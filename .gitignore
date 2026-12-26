@@ -1,0 +1,21 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Web
+web/node_modules/
+web/dist/
+
+# Datasets & Model Checkpoints
+data/
+checkpoints/*.pt
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

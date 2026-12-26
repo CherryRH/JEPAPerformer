@@ -1,0 +1,185 @@
+{
+  "arch": "piano_jepa_88_rl",
+  "checkpoint": "checkpoints/piano_88key_jepa_rl.pt",
+  "n_params": 875937,
+  "mean_latency_ms": 1.071,
+  "mean_f1": 0.8506,
+  "zero_shot_f1": 0.8397,
+  "pieces": [
+    {
+      "piece_id": "hanon_01",
+      "title": "哈农 No.1 · 1-2指扩指上行 (Hanon #1)",
+      "split": "train",
+      "frame_f1": 0.8865,
+      "precision": 0.8885,
+      "recall": 0.8845,
+      "matched_onsets": 64,
+      "total_notes": 65,
+      "extra_onsets": 3,
+      "mean_onset_err_ms": 29.1,
+      "fingers_used": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "wrist_mm_per_note": 27.6
+    },
+    {
+      "piece_id": "hanon_02",
+      "title": "哈农 No.2 · 3-4指独立强化 (Hanon #2)",
+      "split": "train",
+      "frame_f1": 0.8636,
+      "precision": 0.9025,
+      "recall": 0.8279,
+      "matched_onsets": 64,
+      "total_notes": 65,
+      "extra_onsets": 0,
+      "mean_onset_err_ms": 31.5,
+      "fingers_used": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "wrist_mm_per_note": 29.4
+    },
+    {
+      "piece_id": "hanon_05",
+      "title": "哈农 No.5 · 全五指均匀跑动 (Hanon #5)",
+      "split": "train",
+      "frame_f1": 0.8065,
+      "precision": 0.8307,
+      "recall": 0.7837,
+      "matched_onsets": 53,
+      "total_notes": 65,
+      "extra_onsets": 14,
+      "mean_onset_err_ms": 19.3,
+      "fingers_used": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "wrist_mm_per_note": 34.7
+    },
+    {
+      "piece_id": "hanon_08",
+      "title": "哈农 No.8 · 三度交替推进 (Hanon #8)",
+      "split": "train",
+      "frame_f1": 0.9003,
+      "precision": 0.9217,
+      "recall": 0.88,
+      "matched_onsets": 64,
+      "total_notes": 65,
+      "extra_onsets": 2,
+      "mean_onset_err_ms": 24.6,
+      "fingers_used": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "wrist_mm_per_note": 28.9
+    },
+    {
+      "piece_id": "hanon_16",
+      "title": "哈农 No.16 · 3-5指扩指 [零样本] (Hanon #16)",
+      "split": "zero-shot",
+      "frame_f1": 0.8501,
+      "precision": 0.8555,
+      "recall": 0.8448,
+      "matched_onsets": 65,
+      "total_notes": 65,
+      "extra_onsets": 8,
+      "mean_onset_err_ms": 33.8,
+      "fingers_used": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "wrist_mm_per_note": 25.9
+    },
+    {
+      "piece_id": "hanon_17",
+      "title": "哈农 No.17 · 3-4-5指三度扩展 [零样本] (Hanon #17)",
+      "split": "zero-shot",
+      "frame_f1": 0.8709,
+      "precision": 0.8789,
+      "recall": 0.863,
+      "matched_onsets": 62,
+      "total_notes": 65,
+      "extra_onsets": 9,
+      "mean_onset_err_ms": 23.5,
+      "fingers_used": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "wrist_mm_per_note": 27.9
+    },
+    {
+      "piece_id": "hanon_18",
+      "title": "哈农 No.18 · 全指交叉模进 [零样本] (Hanon #18)",
+      "split": "zero-shot",
+      "frame_f1": 0.8711,
+      "precision": 0.8624,
+      "recall": 0.88,
+      "matched_onsets": 58,
+      "total_notes": 65,
+      "extra_onsets": 4,
+      "mean_onset_err_ms": 20.8,
+      "fingers_used": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "wrist_mm_per_note": 28.8
+    },
+    {
+      "piece_id": "hanon_19",
+      "title": "哈农 No.19 · 五指跳进回环 [零样本] (Hanon #19)",
+      "split": "zero-shot",
+      "frame_f1": 0.7952,
+      "precision": 0.8381,
+      "recall": 0.7565,
+      "matched_onsets": 56,
+      "total_notes": 65,
+      "extra_onsets": 9,
+      "mean_onset_err_ms": 27.1,
+      "fingers_used": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "wrist_mm_per_note": 33.0
+    },
+    {
+      "piece_id": "hanon_20",
+      "title": "哈农 No.20 · 六度综合扩展 [零样本] (Hanon #20)",
+      "split": "zero-shot",
+      "frame_f1": 0.8111,
+      "precision": 0.8278,
+      "recall": 0.795,
+      "matched_onsets": 57,
+      "total_notes": 65,
+      "extra_onsets": 5,
+      "mean_onset_err_ms": 33.2,
+      "fingers_used": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "wrist_mm_per_note": 33.2
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jepa-performer"
+version = "0.1.0"
+description = "Lightweight MuJoCo instrument simulation & JEPA musical performer workbench"
+requires-python = ">=3.10"
+dependencies = [
+    "mujoco>=3.1.0",
+    "numpy>=1.26.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["jepa_performer*"]

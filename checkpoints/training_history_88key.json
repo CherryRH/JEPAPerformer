@@ -1,0 +1,153 @@
+{
+  "arch": "piano_jepa_88_rl",
+  "device": "cuda",
+  "n_params": 875937,
+  "total_env_steps": 450560,
+  "train_seconds": 647.38,
+  "history": [
+    {
+      "update": 1,
+      "env_steps": 2048,
+      "mean_reward": 0.275,
+      "ep_f1": 0.0,
+      "avg_fingers_used": 0.0,
+      "wrist_mm_per_note": 0.0,
+      "elapsed_sec": 6.0
+    },
+    {
+      "update": 15,
+      "env_steps": 30720,
+      "mean_reward": 0.357,
+      "ep_f1": 0.0048,
+      "avg_fingers_used": 5.0,
+      "wrist_mm_per_note": 548.4,
+      "elapsed_sec": 50.3
+    },
+    {
+      "update": 30,
+      "env_steps": 61440,
+      "mean_reward": 0.437,
+      "ep_f1": 0.013,
+      "avg_fingers_used": 5.0,
+      "wrist_mm_per_note": 460.9,
+      "elapsed_sec": 94.1
+    },
+    {
+      "update": 45,
+      "env_steps": 92160,
+      "mean_reward": 0.469,
+      "ep_f1": 0.0301,
+      "avg_fingers_used": 5.0,
+      "wrist_mm_per_note": 243.3,
+      "elapsed_sec": 135.2
+    },
+    {
+      "update": 60,
+      "env_steps": 122880,
+      "mean_reward": 0.54,
+      "ep_f1": 0.0337,
+      "avg_fingers_used": 5.0,
+      "wrist_mm_per_note": 240.0,
+      "elapsed_sec": 176.2
+    },
+    {
+      "update": 75,
+      "env_steps": 153600,
+      "mean_reward": 0.483,
+      "ep_f1": 0.1177,
+      "avg_fingers_used": 5.0,
+      "wrist_mm_per_note": 79.9,
+      "elapsed_sec": 219.2
+    },
+    {
+      "update": 90,
+      "env_steps": 184320,
+      "mean_reward": 0.975,
+      "ep_f1": 0.4001,
+      "avg_fingers_used": 5.0,
+      "wrist_mm_per_note": 46.3,
+      "elapsed_sec": 268.7
+    },
+    {
+      "update": 105,
+      "env_steps": 215040,
+      "mean_reward": 1.202,
+      "ep_f1": 0.5838,
+      "avg_fingers_used": 5.0,
+      "wrist_mm_per_note": 39.1,
+      "elapsed_sec": 311.2
+    },
+    {
+      "update": 120,
+      "env_steps": 245760,
+      "mean_reward": 1.283,
+      "ep_f1": 0.6709,
+      "avg_fingers_used": 5.0,
+      "wrist_mm_per_note": 36.3,
+      "elapsed_sec": 356.2
+    },
+    {
+      "update": 135,
+      "env_steps": 276480,
+      "mean_reward": 1.607,
+      "ep_f1": 0.6745,
+      "avg_fingers_used": 5.0,
+      "wrist_mm_per_note": 39.0,
+      "elapsed_sec": 400.1
+    },
+    {
+      "update": 150,
+      "env_steps": 307200,
+      "mean_reward": 1.467,
+      "ep_f1": 0.7076,
+      "avg_fingers_used": 5.0,
+      "wrist_mm_per_note": 40.2,
+      "elapsed_sec": 443.0
+    },
+    {
+      "update": 165,
+      "env_steps": 337920,
+      "mean_reward": 1.592,
+      "ep_f1": 0.7117,
+      "avg_fingers_used": 5.0,
+      "wrist_mm_per_note": 37.8,
+      "elapsed_sec": 486.0
+    },
+    {
+      "update": 180,
+      "env_steps": 368640,
+      "mean_reward": 1.593,
+      "ep_f1": 0.7251,
+      "avg_fingers_used": 5.0,
+      "wrist_mm_per_note": 38.2,
+      "elapsed_sec": 530.6
+    },
+    {
+      "update": 195,
+      "env_steps": 399360,
+      "mean_reward": 1.504,
+      "ep_f1": 0.7328,
+      "avg_fingers_used": 5.0,
+      "wrist_mm_per_note": 37.2,
+      "elapsed_sec": 573.7
+    },
+    {
+      "update": 210,
+      "env_steps": 430080,
+      "mean_reward": 1.596,
+      "ep_f1": 0.7951,
+      "avg_fingers_used": 5.0,
+      "wrist_mm_per_note": 34.0,
+      "elapsed_sec": 616.6
+    },
+    {
+      "update": 220,
+      "env_steps": 450560,
+      "mean_reward": 1.708,
+      "ep_f1": 0.7507,
+      "avg_fingers_used": 5.0,
+      "wrist_mm_per_note": 38.8,
+      "elapsed_sec": 643.9
+    }
+  ]
+}

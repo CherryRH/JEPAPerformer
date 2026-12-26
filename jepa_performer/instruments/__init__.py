@@ -1,0 +1,1 @@
+"""Simulated musical instruments package."""
