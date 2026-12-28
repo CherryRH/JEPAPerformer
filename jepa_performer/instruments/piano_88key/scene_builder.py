@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from jepa_performer.instruments.piano_88key.hands import build_bio22_hand_xml
+
 
 @dataclass(frozen=True)
 class Key88Def:
@@ -111,8 +113,14 @@ WRIST_X_RANGE_88 = (-0.615, 0.615)
 WRIST_Y_RANGE_88 = (-0.012, 0.058)
 
 
-def build_piano_88_mjcf() -> str:
-    """Generate a lightweight, physically accurate 88-key (A0-C8) MuJoCo XML model."""
+def build_piano_88_mjcf(hand_type: str = "bio22") -> str:
+    """Generate a lightweight, physically accurate 88-key (A0-C8) MuJoCo XML model.
+
+    Supported `hand_type`:
+      - "bio22"    : 22-DoF Shadow-isomorphic dexterous right hand (all 5 fingers lateral abduction + 5-DoF thumb)
+      - "legacy16" : Original 16-DoF right hand (kept for reference)
+      - "shadow22" : Reserved pluggable slot for MuJoCo Menagerie Shadow Hand (identical 22-DoF interface)
+    """
     key_bodies: list[str] = []
     for k in KEY88_DEFS:
         if not k.is_black:
@@ -125,7 +133,7 @@ def build_piano_88_mjcf() -> str:
                solreflimit="0.008 1.0" />
         <geom name="g_key_{k.index}" type="box" pos="0 -0.075 0" size="0.0108 0.075 0.010"
               mass="0.045" rgba="0.97 0.96 0.93 1" contype="1" conaffinity="2"
-              friction="0.35 0.005 0.0001" solref="0.006 1.0" />
+              friction="0.18 0.004 0.0001" solref="0.006 1.0" />
       </body>"""
             )
         else:
@@ -138,9 +146,71 @@ def build_piano_88_mjcf() -> str:
                solreflimit="0.008 1.0" />
         <geom name="g_key_{k.index}" type="box" pos="0 -0.0475 0" size="0.0056 0.0475 0.007"
               mass="0.025" rgba="0.11 0.11 0.13 1" contype="1" conaffinity="2"
-              friction="0.35 0.005 0.0001" solref="0.006 1.0" />
+              friction="0.18 0.004 0.0001" solref="0.006 1.0" />
       </body>"""
             )
+
+    if hand_type == "bio22":
+        hand_body_xml, actuators = build_bio22_hand_xml()
+    elif hand_type == "shadow22":
+        raise NotImplementedError(
+            "hand_type='shadow22' slot is reserved for MuJoCo Menagerie Shadow Hand; "
+            "use hand_type='bio22' (exact same 22-DoF action & 94D obs interface) for fast iteration."
+        )
+    elif hand_type == "legacy16":
+        hand_body_xml, actuators = _build_legacy16_hand_xml()
+    else:
+        raise ValueError(f"Unknown hand_type: {hand_type!r}")
+
+    xml = f"""<mujoco model="piano_88key_{hand_type}">
+  <compiler angle="radian" autolimits="true" />
+  <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" />
+
+  <worldbody>
+    <light pos="0.0 -0.45 0.75" dir="0.0 0.45 -0.88" diffuse="0.92 0.92 0.92" />
+
+    <!-- Full 88-key concert grand cabinet -->
+    <body name="piano_cabinet" pos="0.0 0.0 0.0">
+      <geom name="g_keybed" type="box" pos="0 0.005 -0.014" size="0.642 0.092 0.014"
+            rgba="0.10 0.09 0.09 1" contype="0" conaffinity="0" />
+      <geom name="g_keyslip" type="box" pos="0 -0.081 -0.006" size="0.642 0.006 0.014"
+            rgba="0.13 0.10 0.09 1" contype="0" conaffinity="0" />
+      <geom name="g_cheek_l" type="box" pos="-0.630 0.005 0.010" size="0.014 0.092 0.024"
+            rgba="0.13 0.10 0.09 1" contype="0" conaffinity="0" />
+      <geom name="g_cheek_r" type="box" pos="0.630 0.005 0.010" size="0.014 0.092 0.024"
+            rgba="0.13 0.10 0.09 1" contype="0" conaffinity="0" />
+      <geom name="g_nameboard" type="box" pos="0 0.088 0.040" size="0.644 0.014 0.054"
+            rgba="0.11 0.09 0.08 1" contype="0" conaffinity="0" />
+      <geom name="g_brass_trim" type="box" pos="0 0.0735 0.062" size="0.618 0.0015 0.0022"
+            rgba="0.83 0.68 0.36 1" contype="0" conaffinity="0" />
+      <geom name="g_red_felt" type="box" pos="0 0.073 0.024" size="0.614 0.003 0.004"
+            rgba="0.62 0.10 0.14 1" contype="0" conaffinity="0" />
+    </body>
+
+    <!-- Horizontal carriage rail spanning all 88 keys -->
+    <body name="guide_rail" pos="0 -0.232 0.084">
+      <geom name="g_rail_bar" type="capsule" fromto="-0.625 0 0 0.625 0 0" size="0.006"
+            rgba="0.24 0.29 0.38 1" contype="0" conaffinity="0" />
+    </body>
+
+    <!-- Physical 88 hinged piano keys (A0..C8) -->
+    <body name="keyboard_root" pos="0 0 0">
+{"".join(key_bodies)}
+    </body>
+
+{hand_body_xml}
+  </worldbody>
+
+  <actuator>
+{chr(10).join(actuators)}
+  </actuator>
+</mujoco>
+"""
+    return xml
+
+
+def _build_legacy16_hand_xml() -> tuple[str, list[str]]:
+    """Legacy 16-DoF hand MJCF body & actuators."""
 
     finger_bodies: list[str] = []
     actuators: list[str] = [
@@ -179,16 +249,16 @@ def build_piano_88_mjcf() -> str:
                   size="{f.r2:.5f}" mass="0.010" rgba="0.86 0.89 0.93 1" contype="0" conaffinity="0" />
             <geom name="g_f{f.index}_tip" type="sphere" pos="0 {f.l2:.5f} 0" size="{f.r_tip:.5f}"
                   mass="0.008" rgba="0.28 0.78 0.95 1" contype="2" conaffinity="1"
-                  friction="0.45 0.005 0.0001" solref="0.005 1.0" />
+                  friction="0.22 0.004 0.0001" solref="0.005 1.0" />
             <site name="s_f{f.index}_tip" pos="0 {f.l2:.5f} 0" size="0.004" />
           </body>
         </body>"""
         )
         actuators.append(
-            f'    <position name="act_f{f.index}_mcp" joint="j_f{f.index}_mcp" kp="2.6" kv="0.060" ctrlrange="-0.28 0.95" forcerange="-0.9 0.9" />'
+            f'    <position name="act_f{f.index}_mcp" joint="j_f{f.index}_mcp" kp="2.8" kv="0.075" ctrlrange="-0.28 0.95" forcerange="-1.35 1.35" />'
         )
         actuators.append(
-            f'    <position name="act_f{f.index}_pip" joint="j_f{f.index}_pip" kp="1.8" kv="0.042" ctrlrange="0.18 1.30" forcerange="-0.6 0.6" />'
+            f'    <position name="act_f{f.index}_pip" joint="j_f{f.index}_pip" kp="1.9" kv="0.055" ctrlrange="0.18 1.30" forcerange="-0.85 0.85" />'
         )
 
     metacarpal_geoms: list[str] = []
@@ -201,44 +271,7 @@ def build_piano_88_mjcf() -> str:
         )
 
     wx, wy, wz = WRIST_ORIGIN_88
-    # Full 88-key cabinet spans [-0.614, +0.614] -> half width 0.640m with cheek blocks
-    xml = f"""<mujoco model="piano_88key_workbench">
-  <compiler angle="radian" autolimits="true" />
-  <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" />
-
-  <worldbody>
-    <light pos="0.0 -0.45 0.75" dir="0.0 0.45 -0.88" diffuse="0.92 0.92 0.92" />
-
-    <!-- Full 88-key concert grand cabinet -->
-    <body name="piano_cabinet" pos="0.0 0.0 0.0">
-      <geom name="g_keybed" type="box" pos="0 0.005 -0.014" size="0.642 0.092 0.014"
-            rgba="0.10 0.09 0.09 1" contype="0" conaffinity="0" />
-      <geom name="g_keyslip" type="box" pos="0 -0.081 -0.006" size="0.642 0.006 0.014"
-            rgba="0.13 0.10 0.09 1" contype="0" conaffinity="0" />
-      <geom name="g_cheek_l" type="box" pos="-0.630 0.005 0.010" size="0.014 0.092 0.024"
-            rgba="0.13 0.10 0.09 1" contype="0" conaffinity="0" />
-      <geom name="g_cheek_r" type="box" pos="0.630 0.005 0.010" size="0.014 0.092 0.024"
-            rgba="0.13 0.10 0.09 1" contype="0" conaffinity="0" />
-      <geom name="g_nameboard" type="box" pos="0 0.088 0.040" size="0.644 0.014 0.054"
-            rgba="0.11 0.09 0.08 1" contype="0" conaffinity="0" />
-      <geom name="g_brass_trim" type="box" pos="0 0.0735 0.062" size="0.618 0.0015 0.0022"
-            rgba="0.83 0.68 0.36 1" contype="0" conaffinity="0" />
-      <geom name="g_red_felt" type="box" pos="0 0.073 0.024" size="0.614 0.003 0.004"
-            rgba="0.62 0.10 0.14 1" contype="0" conaffinity="0" />
-    </body>
-
-    <!-- Horizontal carriage rail spanning all 88 keys -->
-    <body name="guide_rail" pos="0 -0.232 0.084">
-      <geom name="g_rail_bar" type="capsule" fromto="-0.625 0 0 0.625 0 0" size="0.006"
-            rgba="0.24 0.29 0.38 1" contype="0" conaffinity="0" />
-    </body>
-
-    <!-- Physical 88 hinged piano keys (A0..C8) -->
-    <body name="keyboard_root" pos="0 0 0">
-{"".join(key_bodies)}
-    </body>
-
-    <!-- Articulated 16-DoF splayed sliding right hand -->
+    hand_body_xml = f"""    <!-- Articulated 16-DoF splayed sliding right hand (legacy16) -->
     <body name="hand_mount" pos="{wx:.5f} {wy:.5f} {wz:.5f}" gravcomp="1">
       <joint name="j_wrist_x" type="slide" axis="1 0 0" limited="true" range="{WRIST_X_RANGE_88[0]} {WRIST_X_RANGE_88[1]}" damping="2.6" armature="0.02" />
       <joint name="j_wrist_y" type="slide" axis="0 1 0" limited="true" range="{WRIST_Y_RANGE_88[0]} {WRIST_Y_RANGE_88[1]}" damping="2.4" armature="0.02" />
@@ -253,12 +286,5 @@ def build_piano_88_mjcf() -> str:
             mass="0.005" rgba="0.30 0.72 0.92 1" contype="0" conaffinity="0" />
 {"".join(metacarpal_geoms)}
 {"".join(finger_bodies)}
-    </body>
-  </worldbody>
-
-  <actuator>
-{chr(10).join(actuators)}
-  </actuator>
-</mujoco>
-"""
-    return xml
+    </body>"""
+    return hand_body_xml, actuators

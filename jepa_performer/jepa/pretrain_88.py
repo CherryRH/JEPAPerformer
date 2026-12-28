@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,7 +64,7 @@ class PianoJEPA88WorldModel(nn.Module):
 def collect_babbling_data(n_episodes: int = 90, steps_per_ep: int = 350, seed: int = 42) -> dict[str, np.ndarray]:
     """Purely unsupervised motor babbling across all 88 keys (zero expert rules)."""
     rng = np.random.default_rng(seed)
-    env = Piano88KeyEnv(control_hz=50.0)
+    env = Piano88KeyEnv(control_hz=50.0, hand_type="legacy16")
     rest = env.get_rest_action()
 
     all_obs, all_act, all_local_press = [], [], []
@@ -80,20 +81,28 @@ def collect_babbling_data(n_episodes: int = 90, steps_per_ep: int = 350, seed: i
         abd4 = 0.0
 
         ep_obs, ep_act, ep_lp = [], [], []
-        active_finger = int(rng.integers(0, 5))
+        active_fingers: list[int] = [int(rng.integers(0, 5))]
         hold_counter = 0
 
         for step in range(steps_per_ep):
-            # Smoothly change random wrist glide & finger strike targets every 10-25 steps
+            # Smoothly change random wrist glide & single/multi-finger chord strikes every 10-25 steps
             if hold_counter <= 0:
                 hold_counter = int(rng.integers(10, 26))
                 if rng.random() < 0.35:
                     wx_target = float(np.clip(wx_target + rng.uniform(-0.14, 0.14), -0.56, 0.56))
-                wy_target = float(rng.choice([0.0, 0.0, 0.042]))
+                wy_target = float(rng.choice([0.0, 0.0, 0.036, 0.046]))
                 wz_target = 0.016 if wy_target > 0.02 else float(rng.uniform(-0.004, 0.010))
                 abd0 = float(rng.uniform(-0.12, 0.38))
                 abd4 = float(rng.uniform(-0.38, 0.12))
-                active_finger = int(rng.integers(0, 6))  # 5 = rest
+                r_mode = float(rng.random())
+                if r_mode < 0.12:
+                    active_fingers = []  # rest
+                elif r_mode < 0.58:
+                    active_fingers = [int(rng.integers(0, 5))]  # single note
+                elif r_mode < 0.85:
+                    active_fingers = [int(x) for x in rng.choice(5, size=2, replace=False)]  # dyad
+                else:
+                    active_fingers = [int(x) for x in rng.choice(5, size=3, replace=False)]  # triad
             hold_counter -= 1
 
             act = rest.copy()
@@ -103,14 +112,17 @@ def collect_babbling_data(n_episodes: int = 90, steps_per_ep: int = 350, seed: i
             act[3] = float(rng.uniform(-0.08, 0.08))
             act[4] = abd0
             act[5] = abd4
-            if active_finger < 5:
-                f = FINGER88_DEFS[active_finger]
-                act[6 + 2 * active_finger] = f.strike_mcp + float(rng.uniform(-0.06, 0.06))
-                act[6 + 2 * active_finger + 1] = f.strike_pip
+            for af in active_fingers:
+                f = FINGER88_DEFS[af]
+                act[6 + 2 * af] = f.strike_mcp + float(rng.uniform(-0.06, 0.06))
+                act[6 + 2 * af + 1] = f.strike_pip
 
+            cur_wx = float(env.get_wrist_qpos()[0])
             res = env.step(act)
             ep_obs.append(obs.copy())
-            ep_act.append(act.astype(np.float32))
+            act_equiv = act.astype(np.float32).copy()
+            act_equiv[0] = float(act[0] - cur_wx)  # Translation-equivariant wrist delta
+            ep_act.append(act_equiv)
             ep_lp.append(obs[-15:].copy())  # local 15 keys pressed flags
             obs = res.obs
 
@@ -178,7 +190,8 @@ def pretrain_world_model(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     cfg = PianoJEPA88WMConfig()
     ds = BabbleDataset(data, pred_horizon=cfg.pred_horizon)
-    loader = DataLoader(ds, batch_size=batch_size, shuffle=True, drop_last=True, num_workers=2)
+    n_workers = 0 if sys.platform == "win32" else 2
+    loader = DataLoader(ds, batch_size=batch_size, shuffle=True, drop_last=True, num_workers=n_workers)
 
     model = PianoJEPA88WorldModel(cfg).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=1.2e-3, weight_decay=1e-4)
@@ -231,6 +244,8 @@ def pretrain_world_model(
             "model_state": model.state_dict(),
             "obs_mean": ds.obs_mean,
             "obs_std": ds.obs_std,
+            "act_mean": ds.act_mean,
+            "act_std": ds.act_std,
             "erank": round(last_erank, 2),
             "pretrain_seconds": round(time.perf_counter() - t_tr, 2),
         },

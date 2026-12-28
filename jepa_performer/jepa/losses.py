@@ -19,8 +19,9 @@ import torch.nn.functional as F
 def effective_rank(z: torch.Tensor, eps: float = 1e-8) -> float:
     """Compute matrix effective rank exp(H(sigma_norm)) of batch embeddings (B, D)."""
     with torch.no_grad():
-        zc = z.float() - z.float().mean(dim=0, keepdim=True)
-        # Use singular values of centered batch
+        zc = z.detach().float().cpu()
+        zc = zc - zc.mean(dim=0, keepdim=True)
+        # Use singular values of centered batch (CPU avoids XPU fallback warning)
         svals = torch.linalg.svdvals(zc)
         p = svals / (svals.sum() + eps)
         entropy = -(p * torch.log(p + eps)).sum()

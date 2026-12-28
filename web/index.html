@@ -56,7 +56,7 @@
 
             <!-- Floating Top-Left Stage HUD -->
             <div class="hud-top-left">
-              <div class="hud-pill" id="hud-spec">MuJoCo · 50 Hz · obs 50D · act 12D</div>
+              <div class="hud-pill" id="hud-spec">MuJoCo · 50 Hz · obs 77D · act 16D · 88 Keys</div>
               <div class="hud-pill accent" id="hud-clock">0.00 s · Beat 0.0</div>
             </div>
 
@@ -68,10 +68,10 @@
               <button class="cam-btn" data-cam="top">俯视键床</button>
             </div>
 
-            <!-- Floating Bottom Interactive 5-Key Quick Strip -->
+            <!-- Floating Bottom Hotkey Bar -->
             <div class="hud-bottom-keys">
-              <div class="quick-key-strip" id="quick-key-strip"></div>
-              <div class="hotkey-hint">键盘 <b>A S D F G</b> 驱动物理五指弹奏 · <b>Space</b> 播放/暂停 · <b>R</b> 重置</div>
+              <div class="quick-key-strip" id="quick-key-strip" style="display:none;"></div>
+              <div class="hotkey-hint"><b>Space</b> 播放/暂停 · <b>R</b> 重置 · 左键旋转 / 滚轮缩放 3D 视口</div>
             </div>
           </div>
 
@@ -83,7 +83,7 @@
                 <button id="btn-reset" class="btn">↺ 重置</button>
 
                 <div class="segmented" id="mode-segmented">
-                  <button class="seg-btn active" data-mode="jepa" id="btn-mode-jepa">JEPA-RL 涌现演奏</button>
+                  <button class="seg-btn active" data-mode="jepa" id="btn-mode-jepa">JEPA / INTACT 演奏</button>
                   <button class="seg-btn" data-mode="idle">静止观察</button>
                 </div>
               </div>
@@ -95,8 +95,8 @@
                 </label>
 
                 <label class="inline-field bpm-field">
-                  <span>BPM <b id="bpm-val">112</b></span>
-                  <input id="bpm-slider" type="range" min="60" max="160" step="2" value="112" />
+                  <span>BPM <b id="bpm-val">92</b></span>
+                  <input id="bpm-slider" type="range" min="60" max="160" step="2" value="92" />
                 </label>
 
                 <label class="check-field">
@@ -124,7 +124,7 @@
             <div class="panel-card">
               <div class="panel-head">
                 <h3>演奏评测指标</h3>
-                <span class="tag" id="piece-subtitle-tag">固定五音 C4–G4</span>
+                <span class="tag" id="piece-subtitle-tag">88 键全尺寸 A0–C8</span>
               </div>
               <div class="metric-grid">
                 <div class="metric-box highlight">
@@ -174,7 +174,7 @@
                 <button id="btn-refresh-traj" class="mini-btn">刷新</button>
               </div>
               <p class="panel-desc">
-                点击底部「录制轨迹」即可将 MuJoCo 的状态观测 <code>obs (50D)</code>、动作 <code>act (12D)</code> 与未来乐谱窗口保存为压缩 <code>.npz</code>，直接供下一阶段 Piano-JEPA 预训练使用。
+                点击底部「录制轨迹」即可将 MuJoCo 的状态观测 <code>obs (77D)</code>、动作 <code>act (16D)</code> 与未来乐谱窗口保存为压缩 <code>.npz</code>，直接供下一阶段 Piano-JEPA 预训练使用。
               </p>
               <div id="record-status-box" class="info-banner">未在录制 · 准备就绪</div>
               <div id="trajectory-list" class="traj-list"></div>

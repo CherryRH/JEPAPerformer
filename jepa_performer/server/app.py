@@ -15,7 +15,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from jepa_performer.core.recorder import TrajectoryRecorder
-from jepa_performer.instruments.piano_88key.hanon import PerformanceTracker88, build_hanon_repertoire
+from jepa_performer.instruments.piano_88key.hanon import PerformanceTracker88, build_full_repertoire
+from jepa_performer.instruments.piano_88key.scene_builder import WHITE_PITCH
 from jepa_performer.instruments.registry import create_instrument, list_instruments
 
 
@@ -27,7 +28,7 @@ CHECKPOINT_PATH = PROJECT_ROOT / "checkpoints" / "piano_88key_jepa_rl.pt"
 HISTORY_PATH = PROJECT_ROOT / "checkpoints" / "training_history_88key.json"
 EVAL_REPORT_PATH = PROJECT_ROOT / "checkpoints" / "eval_report_88key.json"
 
-REPERTOIRE = build_hanon_repertoire(n_bars_asc=6)
+REPERTOIRE = build_full_repertoire(n_bars_asc=6)
 
 app = FastAPI(title="JEPA Performer Workbench (88-Key Hanon)", version="0.4.0")
 
@@ -130,14 +131,24 @@ class SimSession:
         try:
             from jepa_performer.jepa.eval_88 import JEPARL88InferencePolicy
 
-            self.jepa_policy = JEPARL88InferencePolicy(CHECKPOINT_PATH, device="cpu")
+            policy = JEPARL88InferencePolicy(CHECKPOINT_PATH, device="cpu")
+            if policy.cfg.obs_dim != self.env.spec.obs_dim or policy.cfg.act_dim != self.env.spec.act_dim:
+                self.jepa_policy = None
+                self.jepa_error = f"Checkpoint dims ({policy.cfg.obs_dim}D/{policy.cfg.act_dim}D) do not match env ({self.env.spec.obs_dim}D/{self.env.spec.act_dim}D)"
+                return
+            self.jepa_policy = policy
             self.jepa_error = None
         except Exception as exc:
             self.jepa_policy = None
             self.jepa_error = str(exc)
 
     def reset(self) -> None:
-        init_wx = self.piece.notes[0].x + 0.02 if self.piece.notes else None
+        if self.piece.notes:
+            fb = self.piece.notes[0].start_beat
+            fn = [n for n in self.piece.notes if abs(n.start_beat - fb) < 1e-4]
+            init_wx = float(np.mean([n.x for n in fn])) if len(fn) >= 2 else float(fn[0].x + 2.0 * WHITE_PITCH)
+        else:
+            init_wx = None
         self.last_obs = self.env.reset(initial_wrist_x=init_wx)
         self.tracker.reset(self.piece, self.bpm)
 

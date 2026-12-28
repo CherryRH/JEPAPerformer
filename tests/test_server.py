@@ -12,7 +12,7 @@ def test_rest_handlers() -> None:
     assert [i["id"] for i in insts] == ["piano_88key"]
 
     pieces = api_repertoire()["pieces"]
-    assert len(pieces) == 20
+    assert len(pieces) >= 20
 
     status = api_jepa_status()
     assert status["instrument_id"] == "piano_88key"
