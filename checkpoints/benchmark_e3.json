@@ -1,0 +1,76 @@
+{
+  "tag": "e3",
+  "ckpt": "checkpoints/piano_88key_jepa_rl_e3.pt",
+  "suites": [
+    "biomech"
+  ],
+  "biomech": {
+    "summary": {
+      "min_sep_mean_mm": 10.06,
+      "min_sep_p05_mm": -10.03,
+      "overlap_lt12mm_pct": 44.65,
+      "crossing_pct": 16.3,
+      "idle_finger_vel": 0.9168,
+      "abd_rms": 0.4771
+    },
+    "pieces": {
+      "hanon_01": {
+        "min_sep_mean_mm": 8.78,
+        "min_sep_p05_mm": -10.43,
+        "overlap_lt12mm_pct": 48.14,
+        "crossing_pct": 24.07,
+        "idle_finger_vel": 0.9506,
+        "abd_rms": 0.4926
+      },
+      "hanon_16": {
+        "min_sep_mean_mm": 10.28,
+        "min_sep_p05_mm": -10.25,
+        "overlap_lt12mm_pct": 41.96,
+        "crossing_pct": 18.24,
+        "idle_finger_vel": 0.9769,
+        "abd_rms": 0.4874
+      },
+      "hanon_18": {
+        "min_sep_mean_mm": 10.09,
+        "min_sep_p05_mm": -10.18,
+        "overlap_lt12mm_pct": 40.21,
+        "crossing_pct": 19.06,
+        "idle_finger_vel": 0.9723,
+        "abd_rms": 0.4769
+      },
+      "hanon_18_eb": {
+        "min_sep_mean_mm": 11.22,
+        "min_sep_p05_mm": -11.42,
+        "overlap_lt12mm_pct": 39.71,
+        "crossing_pct": 11.37,
+        "idle_finger_vel": 0.9306,
+        "abd_rms": 0.4656
+      },
+      "zs_triads_c": {
+        "min_sep_mean_mm": 8.35,
+        "min_sep_p05_mm": -5.87,
+        "overlap_lt12mm_pct": 66.6,
+        "crossing_pct": 9.26,
+        "idle_finger_vel": 0.7048,
+        "abd_rms": 0.4928
+      },
+      "zs_chords_d": {
+        "min_sep_mean_mm": 10.63,
+        "min_sep_p05_mm": 0.13,
+        "overlap_lt12mm_pct": 52.29,
+        "crossing_pct": 4.59,
+        "idle_finger_vel": 0.7383,
+        "abd_rms": 0.4661
+      },
+      "zs_melody_chords": {
+        "min_sep_mean_mm": 11.69,
+        "min_sep_p05_mm": -0.13,
+        "overlap_lt12mm_pct": 39.4,
+        "crossing_pct": 5.6,
+        "idle_finger_vel": 0.7006,
+        "abd_rms": 0.4069
+      }
+    }
+  },
+  "elapsed_sec": 22.59
+}
