@@ -1,0 +1,58 @@
+# Exp W53-CTRL-02: Sum-normalized wrong-key penalty + h=0 action smoothness + Stage A WM replay anchor
+
+exp_name: "w53_ctrl02_clean"
+env_config_path: "configs/env/piano88_bio22.yaml"
+wm_config_path: "configs/world_model/wm_token_v4.yaml"
+wm_checkpoint_path: "checkpoints/w53_wm05_token_geom/model.pt"
+primitives_config_path: "configs/data/primitives_base.yaml"
+eval_config_path: "configs/eval/primitives.yaml"
+stage_a_train_path: "data/stage_a_explore/train.npz"
+checkpoint_dir: "checkpoints/w53_ctrl02_clean"
+
+policy:
+  goal_dim: 7
+  d_model: 96
+  n_heads: 4
+  n_layers: 2
+  ffn_mult: 2
+  dropout: 0.0
+
+dyna:
+  seed: 42
+  rounds: 14
+  episodes_per_round: 24
+  episode_duration_sec: 4.5
+  workers: 8
+  replay_max_episodes: 160
+  stage_a_mix_episodes: 48
+  noise_std_start: 0.12
+  noise_std_end: 0.015
+  wm_epochs_per_round: 2
+  wm_batch_size: 256
+  wm_lr: 0.0003
+  wm_rollout_horizon: 8
+  wm_window_stride: 4
+  imag_epochs_per_round: 4
+  imag_batch_size: 256
+  imag_lr: 0.001
+  imag_weight_decay: 0.0001
+  imag_horizon: 8
+  imag_window_stride: 3
+  grad_clip_norm: 1.0
+  ema_tau: 0.995
+  onset_lead_steps: 1
+  eval_every_rounds: 7
+
+imag_loss:
+  target_press_depth: 0.85
+  w_hit: 8.0
+  w_wrong: 2.5
+  wrong_key_sum: true
+  w_strike_vel: 3.0
+  w_wrist_align: 1.5
+  w_collision: 4.0
+  min_tip_sep_m: 0.015
+  w_smooth: 2.0
+  w_abd_reg: 0.12
+  w_effort: 0.05
+  horizon_decay: 0.94

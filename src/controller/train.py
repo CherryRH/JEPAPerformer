@@ -202,6 +202,7 @@ def compute_imagination_loss(
     target_svel: torch.Tensor,
     target_dx: torch.Tensor,
     loss_cfg: ImagLossConfig,
+    prev_act0: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Differentiable H-step latent imagination loss optimizing GoalConditionedTokenController."""
     bsz, horizon, _, _ = goal_seq.shape
@@ -223,7 +224,7 @@ def compute_imagination_loss(
     l_abd_acc = torch.tensor(0.0, device=device)
     l_effort_acc = torch.tensor(0.0, device=device)
 
-    prev_act: torch.Tensor | None = None
+    prev_act: torch.Tensor | None = prev_act0
     abd_indices = (5, 7, 10, 13, 16, 19)
 
     for h in range(horizon):
@@ -244,7 +245,10 @@ def compute_imagination_loss(
 
         wrong_mask = (~hit_mask) & (lead < 0.5)
         if torch.any(wrong_mask):
-            l_wrong = pred_d[wrong_mask].pow(2).mean()
+            if loss_cfg.wrong_key_sum:
+                l_wrong = (pred_d.pow(2) * wrong_mask.float()).sum(dim=-1).mean()
+            else:
+                l_wrong = pred_d[wrong_mask].pow(2).mean()
         else:
             l_wrong = torch.tensor(0.0, device=device)
 
@@ -336,6 +340,10 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
         f"rounds={cfg.dyna.rounds} device={dev}"
     )
 
+    stage_a_data = None
+    if cfg.dyna.stage_a_mix_episodes > 0 and Path(cfg.stage_a_train_path).exists():
+        stage_a_data = dict(np.load(cfg.stage_a_train_path))
+
     replay: dict[str, np.ndarray] | None = None
     t_start = time.perf_counter()
     eval_history: list[dict[str, Any]] = []
@@ -384,29 +392,39 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                 for k in replay
             }
 
-        # 1. Co-adapt World Model on replay buffer
+        # 1. Co-adapt World Model on replay buffer (+ Stage A exploration anchor if enabled)
         n_ep, t_plus_1, _ = replay["obs"].shape
         hw = cfg.dyna.wm_rollout_horizon
         sw = cfg.dyna.wm_window_stride
         lo = env.obs_layout
         fscale = env_cfg.obs_norm.force_scale_n
         wo0, wof, wac, wd, wkv, wsv, wtip, wf, wd0, wkv0, wtip0, wf0 = [], [], [], [], [], [], [], [], [], [], [], []
-        for e in range(n_ep):
-            for t0 in range(0, t_plus_1 - 1 - hw, sw):
-                o0_r = replay["obs"][e, t0]
-                of_r = replay["obs"][e, t0 + 1 : t0 + 1 + hw]
-                wo0.append((o0_r - obs_mean) / obs_std)
-                wof.append((of_r - obs_mean) / obs_std)
-                wac.append(replay["actions"][e, t0 : t0 + hw])
-                wd.append(of_r[:, lo.local_depths])
-                wkv.append(of_r[:, lo.local_key_vels])
-                wsv.append(replay["local_strike_vel"][e, t0 + 1 : t0 + 1 + hw])
-                wtip.append(replay["tip_pos_rel"][e, t0 + 1 : t0 + 1 + hw])
-                wf.append(np.clip(replay["forces"][e, t0 + 1 : t0 + 1 + hw] / fscale, 0.0, 1.0))
-                wd0.append(o0_r[lo.local_depths])
-                wkv0.append(o0_r[lo.local_key_vels])
-                wtip0.append(replay["tip_pos_rel"][e, t0])
-                wf0.append(np.clip(replay["forces"][e, t0] / fscale, 0.0, 1.0))
+
+        def _append_wm_episodes(src: dict[str, np.ndarray], ep_indices: list[int]) -> None:
+            src_t1 = src["obs"].shape[1]
+            for e in ep_indices:
+                for t0 in range(0, src_t1 - 1 - hw, sw):
+                    o0_r = src["obs"][e, t0]
+                    of_r = src["obs"][e, t0 + 1 : t0 + 1 + hw]
+                    wo0.append((o0_r - obs_mean) / obs_std)
+                    wof.append((of_r - obs_mean) / obs_std)
+                    wac.append(src["actions"][e, t0 : t0 + hw])
+                    wd.append(of_r[:, lo.local_depths])
+                    wkv.append(of_r[:, lo.local_key_vels])
+                    wsv.append(src["local_strike_vel"][e, t0 + 1 : t0 + 1 + hw])
+                    wtip.append(src["tip_pos_rel"][e, t0 + 1 : t0 + 1 + hw])
+                    wf.append(np.clip(src["forces"][e, t0 + 1 : t0 + 1 + hw] / fscale, 0.0, 1.0))
+                    wd0.append(o0_r[lo.local_depths])
+                    wkv0.append(o0_r[lo.local_key_vels])
+                    wtip0.append(src["tip_pos_rel"][e, t0])
+                    wf0.append(np.clip(src["forces"][e, t0] / fscale, 0.0, 1.0))
+
+        _append_wm_episodes(replay, list(range(n_ep)))
+        if stage_a_data is not None:
+            rng_mix = np.random.default_rng(cfg.dyna.seed + r * 31)
+            n_sa = stage_a_data["obs"].shape[0]
+            pick = rng_mix.choice(n_sa, size=min(cfg.dyna.stage_a_mix_episodes, n_sa), replace=False).tolist()
+            _append_wm_episodes(stage_a_data, pick)
 
         wm_ds = TensorDataset(
             torch.from_numpy(np.stack(wo0, axis=0).astype(np.float32)),
@@ -440,10 +458,12 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
         # 2. Optimize Controller via Differentiable Latent Imagination (WM frozen)
         hi = cfg.dyna.imag_horizon
         si = cfg.dyna.imag_window_stride
-        io0, ig, itd, ild, itsv, itdx = [], [], [], [], [], []
+        io0, ipa0, ig, itd, ild, itsv, itdx = [], [], [], [], [], [], []
         for e in range(n_ep):
             for t0 in range(0, t_plus_1 - 1 - hi, si):
-                io0.append((replay["obs"][e, t0] - obs_mean) / obs_std)
+                o0_r = replay["obs"][e, t0]
+                io0.append((o0_r - obs_mean) / obs_std)
+                ipa0.append(replay["actions"][e, t0 - 1] if t0 > 0 else np.zeros(env.act_dim, dtype=np.float32))
                 ig.append(replay["goals"][e, t0 : t0 + hi])
                 itd.append(replay["target_depths"][e, t0 : t0 + hi])
                 ild.append(replay["onset_lead"][e, t0 : t0 + hi])
@@ -452,6 +472,7 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
 
         imag_ds = TensorDataset(
             torch.from_numpy(np.stack(io0, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(ipa0, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(ig, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(itd, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(ild, axis=0).astype(np.float32)),
@@ -468,8 +489,10 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
         n_im = 0
         for _ in range(cfg.dyna.imag_epochs_per_round):
             for batch in imag_loader:
-                o0, gs, td, ld, tsv, tdx = [x.to(dev) for x in batch]
-                loss, st = compute_imagination_loss(wm, policy, o0, gs, td, ld, tsv, tdx, cfg.imag_loss)
+                o0, pa0, gs, td, ld, tsv, tdx = [x.to(dev) for x in batch]
+                loss, st = compute_imagination_loss(
+                    wm, policy, o0, gs, td, ld, tsv, tdx, cfg.imag_loss, prev_act0=pa0
+                )
                 opt_pol.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(policy.parameters(), cfg.dyna.grad_clip_norm)

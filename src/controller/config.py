@@ -26,6 +26,7 @@ class DynaConfig:
     episode_duration_sec: float
     workers: int
     replay_max_episodes: int
+    stage_a_mix_episodes: int
     noise_std_start: float
     noise_std_end: float
     wm_epochs_per_round: int
@@ -50,6 +51,7 @@ class ImagLossConfig:
     target_press_depth: float
     w_hit: float
     w_wrong: float
+    wrong_key_sum: bool
     w_strike_vel: float
     w_wrist_align: float
     w_collision: float
@@ -106,6 +108,7 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
             episode_duration_sec=float(d["episode_duration_sec"]),
             workers=int(d["workers"]),
             replay_max_episodes=int(d["replay_max_episodes"]),
+            stage_a_mix_episodes=int(d.get("stage_a_mix_episodes", 0)),
             noise_std_start=float(d["noise_std_start"]),
             noise_std_end=float(d["noise_std_end"]),
             wm_epochs_per_round=int(d["wm_epochs_per_round"]),
@@ -128,6 +131,7 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
             target_press_depth=float(il["target_press_depth"]),
             w_hit=float(il["w_hit"]),
             w_wrong=float(il["w_wrong"]),
+            wrong_key_sum=bool(il.get("wrong_key_sum", False)),
             w_strike_vel=float(il["w_strike_vel"]),
             w_wrist_align=float(il["w_wrist_align"]),
             w_collision=float(il["w_collision"]),
