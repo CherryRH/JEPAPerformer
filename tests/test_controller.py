@@ -126,3 +126,25 @@ def test_build_hindsight_commands_from_note_events() -> None:
     assert len(cmds) == 2
     assert cmds[0].key_index == 39 and abs(cmds[0].duration_sec - 0.80) < 1e-5 and abs(cmds[0].target_velocity - 0.75) < 1e-5
     assert cmds[1].key_index == 43 and abs(cmds[1].duration_sec - 0.50) < 1e-5 and abs(cmds[1].target_velocity - 0.30) < 1e-5
+
+
+def test_pairwise_geom_controller_forward_backward_and_empty_goal_safety() -> None:
+    env_cfg = load_env_config()
+    wm_cfg = load_world_model_config("configs/world_model/wm_token_v4.yaml")
+    ctrl_cfg = load_controller_config("configs/controller/exec_v5_geom.yaml")
+    env = Piano88Bio22Env(cfg=env_cfg)
+
+    wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)
+    policy = GoalConditionedTokenController(ctrl_cfg.policy, wm_cfg.model.d_token)
+    assert policy.use_pairwise_geom
+
+    # Test with both active goal and all-empty (rest) goal to verify zero NaNs
+    z = wm.encode(torch.randn(2, env.obs_dim))
+    tx = wm.predict_probes(z)["tip_pos_rel"][:, :, 0] / env_cfg.goal_horizon.key_rel_x_scale_m
+    g = torch.zeros(2, env_cfg.goal_horizon.max_events, 7)
+    g[0, 0, 6] = 1.0  # sample 0 has active goal; sample 1 is pure rest (all empty!)
+    act, h = policy.forward_with_state(z, g, hidden=None, tip_x_norm=tx)
+    assert act.shape == (2, 22) and torch.isfinite(act).all()
+    assert h is not None and torch.isfinite(h).all()
+    act.sum().backward()
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in policy.geom_block.parameters())

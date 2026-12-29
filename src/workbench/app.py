@@ -136,7 +136,12 @@ class LiveControllerRunner:
         on = torch.from_numpy(((obs - self.obs_mean) / self.obs_std).astype(np.float32)).unsqueeze(0)
         gt = torch.from_numpy(goal_horizon.astype(np.float32)).unsqueeze(0)
         z = self.wm.encode(on)
-        act_t, self.hidden = self.policy.forward_with_state(z, gt, self.hidden)
+        tx_n = (
+            self.wm.predict_probes(z)["tip_pos_rel"][:, :, 0] / self.env.cfg.goal_horizon.key_rel_x_scale_m
+            if self.policy.use_pairwise_geom
+            else None
+        )
+        act_t, self.hidden = self.policy.forward_with_state(z, gt, self.hidden, tip_x_norm=tx_n)
         raw_act = act_t.squeeze(0).numpy()
         self.last_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return raw_act

@@ -19,6 +19,7 @@ class PolicyArchConfig:
     use_gru: bool = False
     independent_finger_heads: bool = False
     history_warmup_steps: int = 0
+    use_pairwise_geom: bool = False
 
 
 @dataclass(frozen=True)
@@ -110,6 +111,7 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
             use_gru=bool(p.get("use_gru", False)),
             independent_finger_heads=bool(p.get("independent_finger_heads", False)),
             history_warmup_steps=int(p.get("history_warmup_steps", 0)),
+            use_pairwise_geom=bool(p.get("use_pairwise_geom", False)),
         ),
         dyna=DynaConfig(
             seed=int(d["seed"]),

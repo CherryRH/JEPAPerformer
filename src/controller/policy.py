@@ -2,10 +2,74 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from src.controller.config import PolicyArchConfig
+
+
+class _PairwiseGeomGoalBlock(nn.Module):
+    """Body-to-Goal Cross-Attention with explicit pairwise (finger_i, goal_k) relative geometry bias & edge values."""
+
+    def __init__(self, d_model: int, n_heads: int, dropout: float) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.d_head = d_model // n_heads
+        self.norm_q = nn.LayerNorm(d_model)
+        self.norm_kv = nn.LayerNorm(d_model)
+        self.q_proj = nn.Linear(d_model, d_model)
+        self.k_proj = nn.Linear(d_model, d_model)
+        self.v_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model)
+
+        # Pairwise edge features: [dx, |dx|, is_black, time_to_onset, valid_mask] -> 5D
+        self.edge_bias = nn.Sequential(
+            nn.Linear(5, 32),
+            nn.SiLU(),
+            nn.Linear(32, n_heads),
+        )
+        self.edge_val = nn.Sequential(
+            nn.Linear(5, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+
+    def forward(
+        self,
+        body: torch.Tensor,
+        goals: torch.Tensor,
+        edge_feats: torch.Tensor,
+        goal_pad: torch.Tensor,
+    ) -> torch.Tensor:
+        # body: (B, 6, D), goals: (B, K, D), edge_feats: (B, 6, K, 5), goal_pad: (B, K) True where invalid
+        bsz, n_body, d = body.shape
+        n_goals = goals.shape[1]
+
+        q = self.q_proj(self.norm_q(body)).view(bsz, n_body, self.n_heads, self.d_head).transpose(1, 2)
+        k = self.k_proj(self.norm_kv(goals)).view(bsz, n_goals, self.n_heads, self.d_head).transpose(1, 2)
+        v = self.v_proj(self.norm_kv(goals)).view(bsz, n_goals, self.n_heads, self.d_head).transpose(1, 2)
+
+        logits = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_head)  # (B, H, 6, K)
+        bias = self.edge_bias(edge_feats).permute(0, 3, 1, 2)  # (B, H, 6, K)
+        logits = logits + bias
+
+        # Guard against all-empty goal frames (rest): unmask slot 0 softly and zero out output via valid mask
+        all_pad = goal_pad.all(dim=1, keepdim=True)  # (B, 1)
+        safe_pad = goal_pad & (~all_pad)
+        logits = logits.masked_fill(safe_pad[:, None, None, :], -1e9)
+
+        attn = F.softmax(logits, dim=-1)  # (B, H, 6, K)
+        attn = attn * (~all_pad[:, None, None, :]).float()
+
+        # Value aggregation + pairwise edge value injection
+        val_out = torch.matmul(attn, v).transpose(1, 2).reshape(bsz, n_body, d)
+        attn_mean = attn.mean(dim=1)  # (B, 6, K)
+        e_val = (attn_mean.unsqueeze(-1) * self.edge_val(edge_feats)).sum(dim=2)  # (B, 6, D)
+        return body + self.out_proj(val_out + e_val)
 
 
 class _BodyGoalCrossBlock(nn.Module):
@@ -67,6 +131,9 @@ class GoalConditionedTokenController(nn.Module):
         self.blocks = nn.ModuleList(
             [_BodyGoalCrossBlock(d, cfg.n_heads, cfg.ffn_mult, cfg.dropout) for _ in range(cfg.n_layers)]
         )
+        self.use_pairwise_geom = cfg.use_pairwise_geom
+        if self.use_pairwise_geom:
+            self.geom_block = _PairwiseGeomGoalBlock(d, cfg.n_heads, cfg.dropout)
         self.out_norm = nn.LayerNorm(d)
 
         # Optional per-body-part GRU temporal memory (wrist + 5 fingers maintain independent phase states)
@@ -94,6 +161,7 @@ class GoalConditionedTokenController(nn.Module):
         z_tokens: torch.Tensor,
         goal_horizon: torch.Tensor,
         hidden: torch.Tensor | None = None,
+        tip_x_norm: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Compute bounded [-1, 1]^22 motor action and updated per-body GRU hidden state."""
         bsz = z_tokens.shape[0]
@@ -102,6 +170,21 @@ class GoalConditionedTokenController(nn.Module):
         goals = self.goal_encoder(goal_horizon) + self.goal_type_emb  # (B, K, d)
 
         goal_pad = goal_horizon[:, :, 6] < 0.5
+        if self.use_pairwise_geom:
+            if tip_x_norm is None:
+                body_x = torch.zeros(bsz, 6, device=z_tokens.device, dtype=z_tokens.dtype)
+            else:
+                wrist_x = torch.zeros(bsz, 1, device=z_tokens.device, dtype=z_tokens.dtype)
+                body_x = torch.cat([wrist_x, tip_x_norm], dim=1)  # (B, 6)
+            goal_x = goal_horizon[:, :, 0]       # (B, K)
+            dx = goal_x[:, None, :] - body_x[:, :, None]  # (B, 6, K)
+            abs_dx = dx.abs()
+            is_blk = goal_horizon[:, :, 2][:, None, :].expand(-1, 6, -1)
+            t_on = goal_horizon[:, :, 4][:, None, :].expand(-1, 6, -1)
+            valid = goal_horizon[:, :, 6][:, None, :].expand(-1, 6, -1)
+            edge_feats = torch.stack([dx, abs_dx, is_blk, t_on, valid], dim=-1)  # (B, 6, K, 5)
+            body = self.geom_block(body, goals, edge_feats, goal_pad)
+
         key_pad = torch.zeros(bsz, keys.shape[1], dtype=torch.bool, device=z_tokens.device)
         ctx_pad = torch.cat([goal_pad, key_pad], dim=1)
         context = torch.cat([goals, keys], dim=1)
