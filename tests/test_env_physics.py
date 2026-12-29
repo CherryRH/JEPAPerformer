@@ -11,7 +11,7 @@ from src.env import Piano88Bio22Env
 def test_rest_pose_dimensions_and_zero_false_contacts() -> None:
     env = Piano88Bio22Env()
     obs = env.reset()
-    assert obs.shape == (136,)
+    assert obs.shape == (166,)
     assert env.act_dim == 22
     assert len(env.keys) == 88
 

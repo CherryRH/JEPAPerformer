@@ -52,6 +52,7 @@ class WMLossConfig:
     strike_vel_boost: float
     strike_vel_cond_weight: float
     tip_pos_beta: float
+    w_probe_h0: float
     horizon_decay: float
 
 
@@ -120,6 +121,7 @@ def load_world_model_config(path: str | Path) -> WorldModelConfig:
             strike_vel_boost=float(lo["strike_vel_boost"]),
             strike_vel_cond_weight=float(lo["strike_vel_cond_weight"]),
             tip_pos_beta=float(lo["tip_pos_beta"]),
+            w_probe_h0=float(lo["w_probe_h0"]),
             horizon_decay=float(lo["horizon_decay"]),
         ),
     )

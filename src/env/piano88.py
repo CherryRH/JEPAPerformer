@@ -313,13 +313,18 @@ class Piano88Bio22Env:
         local_depths = np.zeros(win, dtype=np.float32)
         local_pressed = np.zeros(win, dtype=np.float32)
         local_vels = np.zeros(win, dtype=np.float32)
+        local_key_x_rel = np.zeros(win, dtype=np.float32)
+        local_key_is_black = np.zeros(win, dtype=np.float32)
         kv_lo, kv_hi = on.key_vel_clip
+        x_scale = self.cfg.goal_horizon.key_rel_x_scale_m
         for j in range(win):
             ki = center_idx - half + j
             if 0 <= ki < kb.n_keys:
                 local_depths[j] = all_depths[ki]
                 local_pressed[j] = 1.0 if self._key_pressed[ki] else 0.0
                 local_vels[j] = float(np.clip(all_vels[ki] / on.key_vel_scale_rad_s, kv_lo, kv_hi))
+                local_key_x_rel[j] = float((self.key_x[ki] - wrist_q[0]) / x_scale)
+                local_key_is_black[j] = 1.0 if self.key_is_black[ki] else 0.0
 
         span = np.maximum(self.action_high - self.action_low, 1e-4)
         prev_act_norm = np.clip(2.0 * (self._last_ctrl - self.action_low) / span - 1.0, -1.0, 1.0).astype(np.float32)
@@ -333,6 +338,7 @@ class Piano88Bio22Env:
                 tip_heights, tip_x_rel, tip_y_rel, forces_norm,
                 local_depths, local_pressed,
                 prev_act_norm, local_vels, self._last_tip_z_vel,
+                local_key_x_rel, local_key_is_black,
             ]
         ).astype(np.float32)
 

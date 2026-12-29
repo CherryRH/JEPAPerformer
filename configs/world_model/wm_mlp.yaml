@@ -46,4 +46,5 @@ loss:
   strike_vel_boost: 8.0
   strike_vel_cond_weight: 0.0
   tip_pos_beta: 1.0
+  w_probe_h0: 0.0
   horizon_decay: 0.92

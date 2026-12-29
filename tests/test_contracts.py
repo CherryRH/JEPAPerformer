@@ -11,8 +11,10 @@ from src.env import Piano88Bio22Env, load_env_config
 def test_obs_layout_dimensions_match_env() -> None:
     cfg = load_env_config()
     layout = ObsLayout.for_bio22(local_key_window=cfg.keyboard.local_key_window, act_dim=22)
-    assert layout.obs_dim == 136
+    assert layout.obs_dim == 166
     assert layout.local_depths.stop - layout.local_depths.start == cfg.keyboard.local_key_window
+    assert layout.local_key_x_rel.stop - layout.local_key_x_rel.start == cfg.keyboard.local_key_window
+    assert layout.local_key_is_black.stop - layout.local_key_is_black.start == cfg.keyboard.local_key_window
     assert layout.prev_act_norm.stop - layout.prev_act_norm.start == 22
 
 

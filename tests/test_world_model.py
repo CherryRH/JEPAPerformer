@@ -14,7 +14,7 @@ from src.world_model import build_world_model, compute_wm_loss, load_world_model
 def test_exploration_collector_shapes_and_strikes() -> None:
     cfg = load_explore_config()
     ds = collect_exploration_dataset(cfg, n_episodes=2, base_seed=123, workers=1)
-    assert ds["obs"].shape == (2, cfg.episode_steps + 1, 136)
+    assert ds["obs"].shape == (2, cfg.episode_steps + 1, 166)
     assert ds["actions"].shape == (2, cfg.episode_steps, 22)
     assert ds["tip_pos_rel"].shape == (2, cfg.episode_steps + 1, 5, 3)
     assert ds["forces"].shape == (2, cfg.episode_steps + 1, 5)

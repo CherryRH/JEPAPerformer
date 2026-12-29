@@ -80,6 +80,8 @@ class ObsLayout:
     prev_act_norm: slice
     local_key_vels: slice
     tip_z_vels: slice
+    local_key_x_rel: slice
+    local_key_is_black: slice
     obs_dim: int
 
     @classmethod
@@ -107,6 +109,8 @@ class ObsLayout:
             prev_act_norm=_take(act_dim),
             local_key_vels=_take(local_key_window),
             tip_z_vels=_take(n_fingers),
+            local_key_x_rel=_take(local_key_window),
+            local_key_is_black=_take(local_key_window),
             obs_dim=c,
         )
 

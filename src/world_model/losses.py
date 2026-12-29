@@ -32,6 +32,7 @@ def compute_wm_loss(
     true_tip_pos: torch.Tensor,
     true_forces_norm: torch.Tensor,
     loss_cfg: WMLossConfig,
+    h0_targets: dict[str, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute multi-step JEPA + SADL + physical/proprioceptive probe loss."""
     bsz, horizon, _ = act_seq.shape
@@ -91,6 +92,22 @@ def compute_wm_loss(
     f_err = F.smooth_l1_loss(probes["forces_norm"], true_forces_norm, reduction="none").mean(dim=-1)
     l_force = (f_err * h_weights.unsqueeze(0)).mean()
 
+    l_h0 = torch.tensor(0.0, device=device)
+    if loss_cfg.w_probe_h0 > 0.0 and h0_targets is not None:
+        p0 = model.predict_probes(z0)
+        d0 = h0_targets["local_depths"]
+        c0_w = 1.0 + loss_cfg.contact_weight_boost * (d0 > loss_cfg.contact_depth_threshold).float()
+        l_d0 = (F.smooth_l1_loss(p0["local_depths"], d0, reduction="none") * c0_w).mean()
+        l_kv0 = (F.smooth_l1_loss(p0["local_key_vels"], h0_targets["local_key_vels"], reduction="none") * c0_w).mean()
+        l_tip0 = F.smooth_l1_loss(p0["tip_pos_rel"], h0_targets["tip_pos_rel"], beta=loss_cfg.tip_pos_beta)
+        l_f0 = F.smooth_l1_loss(p0["forces_norm"], h0_targets["forces_norm"])
+        l_h0 = (
+            loss_cfg.w_depth * l_d0
+            + loss_cfg.w_key_vel * l_kv0
+            + loss_cfg.w_tip_pos * l_tip0
+            + loss_cfg.w_force * l_f0
+        )
+
     total = (
         loss_cfg.w_jepa * l_jepa
         + loss_cfg.w_sadl_var * l_var
@@ -100,6 +117,7 @@ def compute_wm_loss(
         + loss_cfg.w_strike_vel * l_svel
         + loss_cfg.w_tip_pos * l_tip
         + loss_cfg.w_force * l_force
+        + loss_cfg.w_probe_h0 * l_h0
     )
 
     stats = {
@@ -112,5 +130,6 @@ def compute_wm_loss(
         "strike_vel": float(l_svel.item()),
         "tip_pos": float(l_tip.item()),
         "force": float(l_force.item()),
+        "h0_anchor": float(l_h0.item()),
     }
     return total, stats

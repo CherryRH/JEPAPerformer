@@ -151,15 +151,12 @@ class _FactorizedEntityEncoder(nn.Module):
         self.finger4_kin_proj = nn.Linear(9, 16)
         self.finger_shared = nn.Sequential(nn.Linear(21, d_token), nn.LayerNorm(d_token), nn.SiLU(), nn.Linear(d_token, d_token))
 
-        # Instrument Contact-Element Field: per-key [slot_offset_norm, depth, key_vel, pressed] -> 4D
-        self.key_shared = nn.Sequential(nn.Linear(4, d_token), nn.LayerNorm(d_token), nn.SiLU(), nn.Linear(d_token, d_token))
+        # Keyboard Contact-Element Field: per-key [key_x_rel, is_black, depth, key_vel, pressed] -> 5D
+        self.key_shared = nn.Sequential(nn.Linear(5, d_token), nn.LayerNorm(d_token), nn.SiLU(), nn.Linear(d_token, d_token))
 
         self.token_pos_emb = nn.Parameter(torch.randn(1, self.n_tokens, d_token) * 0.02)
         self.blocks = nn.ModuleList([_PreLNTransformerBlock(d_token, n_heads, ffn_mult, dropout) for _ in range(n_layers)])
         self.out_norm = nn.LayerNorm(d_token)
-
-        offsets = torch.linspace(-1.0, 1.0, steps=local_keys)
-        self.register_buffer("slot_offsets", offsets, persistent=False)
 
     def forward(self, obs_norm: torch.Tensor) -> torch.Tensor:
         lead = obs_norm.shape[:-1]
@@ -195,12 +192,13 @@ class _FactorizedEntityEncoder(nn.Module):
         tip_state = torch.stack([tip_x, tip_y, tip_h, tip_vz, forces], dim=-1)  # (B, 5, 5)
         t_fingers = self.finger_shared(torch.cat([all_kin, tip_state], dim=-1))  # (B, 5, d_token)
 
-        # 3. Local instrument contact-element tokens: (B, local_keys, d_token)
+        # 3. Local keyboard contact-element tokens: (B, local_keys, d_token)
+        kx_rel = x[:, lo.local_key_x_rel]
+        k_blk = x[:, lo.local_key_is_black]
         kd = x[:, lo.local_depths]
         kv = x[:, lo.local_key_vels]
         kp = x[:, lo.local_pressed]
-        slot_off = self.slot_offsets.unsqueeze(0).expand(bsz, -1)
-        key_feats = torch.stack([slot_off, kd, kv, kp], dim=-1)
+        key_feats = torch.stack([kx_rel, k_blk, kd, kv, kp], dim=-1)
         t_keys = self.key_shared(key_feats)
 
         tokens = torch.cat([t_wrist, t_fingers, t_keys], dim=1) + self.token_pos_emb

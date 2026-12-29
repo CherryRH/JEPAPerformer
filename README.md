@@ -38,5 +38,5 @@ JEPAPerformer/
 ## 核心接口契约
 
 - **输入（Tier 1 → Tier 2）**：`list[KeyStrokeCommand]`，经 `encode_goal_horizon()` 投影为手心平移等变 `(max_events, 7)` 连续前瞻张量。
-- **物理环境（`src/env/`）**：88 键 + `bio22` 22-DoF 仿生右手，`136D` 平移等变 Markov 观测、`22D` 归一化动作，内置击键峰值角速度物理力度传感与 `snapshot()/restore()`。
+- **物理环境（`src/env/`）**：88 键 + `bio22` 22-DoF 仿生右手，`166D` 平移等变 Markov 观测（含局部键面相对坐标与黑白键几何）、`22D` 归一化动作，内置击键峰值角速度物理力度传感与 `snapshot()/restore()`。
 - **具身世界模型（`src/world_model/`）**：`BaseEmbodiedWorldModel` 统一接口，将自身本体（`wrist + 5 shared fingers`）与局部乐器接触场（`15 local keys`）实体解耦，支持多步开环推演与物理/本体探针解码。
