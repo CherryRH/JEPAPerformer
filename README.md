@@ -16,7 +16,8 @@ JEPAPerformer/
 │   ├── env/                  # 88 键 MuJoCo 钢琴 + bio22 22-DoF 灵巧手仿真
 │   ├── data/                 # 无乐谱物理探索采样器 & 键盘动作原语生成器
 │   ├── world_model/          # Stage A 具身 JEPA 世界模型（MLP / 实体解耦 Token）
-│   └── controller/           # Stage B Goal-Conditioned 分指控制器与 Dyna 潜空间想象
+│   ├── controller/           # Stage B Goal-Conditioned 分指控制器与 Dyna 潜空间想象
+│   └── workbench/            # FastAPI + WebSocket 3D 实时随机原语推理工作台服务端
 ├── eval/                     # 只读泛化评测套件（world_model_eval / primitive_eval）
 ├── tests/                    # 契约、物理回归与世界模型单元测试
 ├── web/                      # Three.js 3D 可视化前端
@@ -33,7 +34,13 @@ JEPAPerformer/
 .\.venv\Scripts\python.exe -m src.data.exploration --config configs/data/explore_base.yaml
 
 # 训练并自动在只读 eval/world_model_eval.py 上评测世界模型
-.\.venv\Scripts\python.exe -m src.world_model.train --config configs/world_model/wm_token_v3.yaml
+.\.venv\Scripts\python.exe -m src.world_model.train --config configs/world_model/wm_token_v4.yaml
+
+# 训练 Stage B 通用键盘执行控制器
+.\.venv\Scripts\python.exe -m src.controller.train --config configs/controller/exec_base.yaml
+
+# 启动 3D 实时随机原语推理工作台（http://127.0.0.1:8000）
+.\.venv\Scripts\python.exe -m src.workbench.app --config configs/workbench/default.yaml
 ```
 
 ## 核心接口契约

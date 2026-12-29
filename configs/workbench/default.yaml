@@ -1,0 +1,17 @@
+# 3D Workbench server configuration for live random keyboard primitive inference
+
+env_config_path: "configs/env/piano88_bio22.yaml"
+primitives_config_path: "configs/data/primitives_base.yaml"
+controller_config_path: "configs/controller/exec_base.yaml"
+controller_checkpoint_path: "checkpoints/w53_ctrl01_token_imag/controller.pt"
+checkpoints_root: "checkpoints"
+web_dist_dir: "web/dist"
+
+runtime:
+  default_category: "mixed_random"
+  episode_duration_sec: 6.0
+  base_seed: 30000
+  stream_hz: 50.0
+  onset_tol_sec: 0.050
+  host: "127.0.0.1"
+  port: 8000

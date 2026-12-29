@@ -12,3 +12,4 @@
 - `data/explore_base.yaml`、`data/primitives_base.yaml`：Stage A 探索与 Stage B 键盘原语配置。
 - `world_model/wm_*.yaml`、`controller/exec_*.yaml`：世界模型与控制器配置。
 - `eval/world_model.yaml`、`eval/primitives.yaml`：只读评测套件配置。
+- `workbench/default.yaml`：3D 具身键盘工作台服务端与实时随机原语推流配置。
