@@ -203,7 +203,11 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
                 o_norm = torch.from_numpy(((obs - obs_mean) / obs_std).astype(np.float32)).unsqueeze(0)
                 g_t = torch.from_numpy(goal).unsqueeze(0)
                 z = wm.encode(o_norm)
-                tip_x_n = wm.predict_probes(z)["tip_pos_rel"][:, :, 0] / x_scale if policy.use_pairwise_geom else None
+                tip_x_n = (
+                    torch.from_numpy((obs[env.obs_layout.tip_x_rel] / x_scale).astype(np.float32)).unsqueeze(0)
+                    if policy.use_pairwise_geom
+                    else None
+                )
                 act_t, hidden = policy.forward_with_state(z, g_t, hidden, tip_x_norm=tip_x_n)
                 raw_act = act_t.squeeze(0).numpy()
                 if noise_std > 0.0:
@@ -280,6 +284,8 @@ def compute_imagination_loss(
     hist_obs_norm: torch.Tensor | None = None,
     hist_goals: torch.Tensor | None = None,
     key_rel_x_scale_m: float = 0.1652,
+    tip_x_norm0: torch.Tensor | None = None,
+    hist_tip_x_norm: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Differentiable H-step latent imagination loss optimizing GoalConditionedTokenController."""
     bsz, horizon, _, _ = goal_seq.shape
@@ -290,7 +296,14 @@ def compute_imagination_loss(
         if policy.use_gru and hist_obs_norm is not None and hist_goals is not None and hist_obs_norm.shape[1] > 0:
             for k in range(hist_obs_norm.shape[1]):
                 z_k = wm.encode(hist_obs_norm[:, k])
-                tx_k = wm.predict_probes(z_k)["tip_pos_rel"][:, :, 0] / key_rel_x_scale_m if policy.use_pairwise_geom else None
+                if policy.use_pairwise_geom:
+                    tx_k = (
+                        hist_tip_x_norm[:, k]
+                        if hist_tip_x_norm is not None
+                        else wm.predict_probes(z_k)["tip_pos_rel"][:, :, 0] / key_rel_x_scale_m
+                    )
+                else:
+                    tx_k = None
                 _, hidden = policy.forward_with_state(z_k, hist_goals[:, k], hidden, tip_x_norm=tx_k)
         z = wm.encode(obs0_norm)
 
@@ -311,11 +324,13 @@ def compute_imagination_loss(
     abd_indices = (5, 7, 10, 13, 16, 19)
 
     for h in range(horizon):
-        tx_h = (
-            wm.predict_probes(z)["tip_pos_rel"][:, :, 0].detach() / key_rel_x_scale_m
-            if policy.use_pairwise_geom
-            else None
-        )
+        if policy.use_pairwise_geom:
+            if h == 0 and tip_x_norm0 is not None:
+                tx_h = tip_x_norm0
+            else:
+                tx_h = wm.predict_probes(z)["tip_pos_rel"][:, :, 0].detach() / key_rel_x_scale_m
+        else:
+            tx_h = None
         act, hidden = policy.forward_with_state(z, goal_seq[:, h], hidden, tip_x_norm=tx_h)
         z = wm.predict_step(z, act)
         probes = wm.predict_probes(z)
@@ -546,17 +561,21 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
 
         # 1b. Pre-Imagination Lightweight Hindsight Physics Anchoring (exact real NoteEvent -> real_act)
         hs_loss_val = 0.0
+        x_scale = env_cfg.goal_horizon.key_rel_x_scale_m
         if cfg.dyna.hindsight_epochs_per_round > 0:
             h_hs = cfg.dyna.hindsight_horizon
             s_hs = max(2, h_hs // 2)
-            ho, hg, ha = [], [], []
+            ho, htx, hg, ha = [], [], [], []
             for e in range(n_ep):
                 for t0 in range(0, t_plus_1 - 1 - h_hs, s_hs):
-                    ho.append((replay["obs"][e, t0 : t0 + h_hs] - obs_mean) / obs_std)
+                    o_raw_seq = replay["obs"][e, t0 : t0 + h_hs]
+                    ho.append((o_raw_seq - obs_mean) / obs_std)
+                    htx.append(o_raw_seq[:, lo.tip_x_rel] / x_scale)
                     hg.append(replay["hs_goals"][e, t0 : t0 + h_hs])
                     ha.append(replay["actions"][e, t0 : t0 + h_hs])
             hs_ds = TensorDataset(
                 torch.from_numpy(np.stack(ho, axis=0).astype(np.float32)),
+                torch.from_numpy(np.stack(htx, axis=0).astype(np.float32)),
                 torch.from_numpy(np.stack(hg, axis=0).astype(np.float32)),
                 torch.from_numpy(np.stack(ha, axis=0).astype(np.float32)),
             )
@@ -565,19 +584,14 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
             policy.train()
             hs_sum, hs_cnt = 0.0, 0
             for _ in range(cfg.dyna.hindsight_epochs_per_round):
-                for ob_seq, g_seq, a_seq in hs_loader:
-                    ob_seq, g_seq, a_seq = ob_seq.to(dev), g_seq.to(dev), a_seq.to(dev)
+                for ob_seq, tx_seq, g_seq, a_seq in hs_loader:
+                    ob_seq, tx_seq, g_seq, a_seq = ob_seq.to(dev), tx_seq.to(dev), g_seq.to(dev), a_seq.to(dev)
                     with torch.no_grad():
                         z_seq = wm.encode(ob_seq)
-                        tx_seq = (
-                            wm.predict_probes(z_seq)["tip_pos_rel"][:, :, :, 0] / env_cfg.goal_horizon.key_rel_x_scale_m
-                            if policy.use_pairwise_geom
-                            else None
-                        )
                     hidden = policy.init_hidden(ob_seq.shape[0], dev, ob_seq.dtype)
                     preds = []
                     for step_i in range(h_hs):
-                        tx_i = tx_seq[:, step_i] if tx_seq is not None else None
+                        tx_i = tx_seq[:, step_i] if policy.use_pairwise_geom else None
                         a_hat, hidden = policy.forward_with_state(z_seq[:, step_i], g_seq[:, step_i], hidden, tip_x_norm=tx_i)
                         preds.append(a_hat)
                     pred_seq = torch.stack(preds, dim=1)
@@ -594,12 +608,13 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
         hi = cfg.dyna.imag_horizon
         si = cfg.dyna.imag_window_stride
         k_hist = cfg.policy.history_warmup_steps if cfg.policy.use_gru else 0
-        io0, ipa0, ig, itd, ild, itsv, itdx = [], [], [], [], [], [], []
-        ih_obs, ih_g = [], []
+        io0, itx0, ipa0, ig, itd, ild, itsv, itdx = [], [], [], [], [], [], [], []
+        ih_obs, ih_tx, ih_g = [], [], []
         for e in range(n_ep):
             for t0 in range(k_hist, t_plus_1 - 1 - hi, si):
                 o0_r = replay["obs"][e, t0]
                 io0.append((o0_r - obs_mean) / obs_std)
+                itx0.append(o0_r[lo.tip_x_rel] / x_scale)
                 ipa0.append(replay["actions"][e, t0 - 1] if t0 > 0 else np.zeros(env.act_dim, dtype=np.float32))
                 ig.append(replay["goals"][e, t0 : t0 + hi])
                 itd.append(replay["target_depths"][e, t0 : t0 + hi])
@@ -607,11 +622,14 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                 itsv.append(replay["target_strike_vel"][e, t0 : t0 + hi])
                 itdx.append(replay["target_dx"][e, t0 : t0 + hi])
                 if k_hist > 0:
-                    ih_obs.append((replay["obs"][e, t0 - k_hist : t0] - obs_mean) / obs_std)
+                    h_raw = replay["obs"][e, t0 - k_hist : t0]
+                    ih_obs.append((h_raw - obs_mean) / obs_std)
+                    ih_tx.append(h_raw[:, lo.tip_x_rel] / x_scale)
                     ih_g.append(replay["goals"][e, t0 - k_hist : t0])
 
         tensors = [
             torch.from_numpy(np.stack(io0, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(itx0, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(ipa0, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(ig, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(itd, axis=0).astype(np.float32)),
@@ -621,6 +639,7 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
         ]
         if k_hist > 0:
             tensors.append(torch.from_numpy(np.stack(ih_obs, axis=0).astype(np.float32)))
+            tensors.append(torch.from_numpy(np.stack(ih_tx, axis=0).astype(np.float32)))
             tensors.append(torch.from_numpy(np.stack(ih_g, axis=0).astype(np.float32)))
 
         imag_ds = TensorDataset(*tensors)
@@ -635,13 +654,14 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
         for _ in range(cfg.dyna.imag_epochs_per_round):
             for batch in imag_loader:
                 batch_dev = [x.to(dev) for x in batch]
-                o0, pa0, gs, td, ld, tsv, tdx = batch_dev[:7]
-                h_obs = batch_dev[7] if k_hist > 0 else None
-                h_g = batch_dev[8] if k_hist > 0 else None
+                o0, tx0, pa0, gs, td, ld, tsv, tdx = batch_dev[:8]
+                h_obs = batch_dev[8] if k_hist > 0 else None
+                h_tx = batch_dev[9] if k_hist > 0 else None
+                h_g = batch_dev[10] if k_hist > 0 else None
                 loss, st = compute_imagination_loss(
                     wm, policy, o0, gs, td, ld, tsv, tdx, cfg.imag_loss,
                     prev_act0=pa0, hist_obs_norm=h_obs, hist_goals=h_g,
-                    key_rel_x_scale_m=env_cfg.goal_horizon.key_rel_x_scale_m,
+                    key_rel_x_scale_m=x_scale, tip_x_norm0=tx0, hist_tip_x_norm=h_tx,
                 )
                 opt_pol.zero_grad()
                 loss.backward()
@@ -681,7 +701,7 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                 gt = torch.from_numpy(goal_np.astype(np.float32)).unsqueeze(0)
                 z_e = wm_eval.encode(on)
                 tx_n = (
-                    wm_eval.predict_probes(z_e)["tip_pos_rel"][:, :, 0] / env_cfg.goal_horizon.key_rel_x_scale_m
+                    torch.from_numpy((obs_np[lo.tip_x_rel] / x_scale).astype(np.float32)).unsqueeze(0)
                     if pol_eval.use_pairwise_geom
                     else None
                 )

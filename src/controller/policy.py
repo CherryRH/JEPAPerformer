@@ -14,11 +14,12 @@ from src.controller.config import PolicyArchConfig
 class _PairwiseGeomGoalBlock(nn.Module):
     """Body-to-Goal Cross-Attention with explicit pairwise (finger_i, goal_k) relative geometry bias & edge values."""
 
-    def __init__(self, d_model: int, n_heads: int, dropout: float) -> None:
+    def __init__(self, d_model: int, n_heads: int, dropout: float, edge_dim: int = 6) -> None:
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
         self.d_head = d_model // n_heads
+        self.edge_dim = edge_dim
         self.norm_q = nn.LayerNorm(d_model)
         self.norm_kv = nn.LayerNorm(d_model)
         self.q_proj = nn.Linear(d_model, d_model)
@@ -26,14 +27,14 @@ class _PairwiseGeomGoalBlock(nn.Module):
         self.v_proj = nn.Linear(d_model, d_model)
         self.out_proj = nn.Linear(d_model, d_model)
 
-        # Pairwise edge features: [dx, |dx|, is_black, time_to_onset, valid_mask] -> 5D
+        # Pairwise edge features: [dx, |dx|, is_black, time_to_onset, (remaining_hold), valid_mask]
         self.edge_bias = nn.Sequential(
-            nn.Linear(5, 32),
+            nn.Linear(edge_dim, 32),
             nn.SiLU(),
             nn.Linear(32, n_heads),
         )
         self.edge_val = nn.Sequential(
-            nn.Linear(5, d_model),
+            nn.Linear(edge_dim, d_model),
             nn.SiLU(),
             nn.Linear(d_model, d_model),
         )
@@ -133,7 +134,7 @@ class GoalConditionedTokenController(nn.Module):
         )
         self.use_pairwise_geom = cfg.use_pairwise_geom
         if self.use_pairwise_geom:
-            self.geom_block = _PairwiseGeomGoalBlock(d, cfg.n_heads, cfg.dropout)
+            self.geom_block = _PairwiseGeomGoalBlock(d, cfg.n_heads, cfg.dropout, edge_dim=cfg.geom_edge_dim)
         self.out_norm = nn.LayerNorm(d)
 
         # Optional per-body-part GRU temporal memory (wrist + 5 fingers maintain independent phase states)
@@ -182,7 +183,11 @@ class GoalConditionedTokenController(nn.Module):
             is_blk = goal_horizon[:, :, 2][:, None, :].expand(-1, 6, -1)
             t_on = goal_horizon[:, :, 4][:, None, :].expand(-1, 6, -1)
             valid = goal_horizon[:, :, 6][:, None, :].expand(-1, 6, -1)
-            edge_feats = torch.stack([dx, abs_dx, is_blk, t_on, valid], dim=-1)  # (B, 6, K, 5)
+            if self.geom_block.edge_dim >= 6:
+                rem_hold = goal_horizon[:, :, 5][:, None, :].expand(-1, 6, -1)
+                edge_feats = torch.stack([dx, abs_dx, is_blk, t_on, rem_hold, valid], dim=-1)
+            else:
+                edge_feats = torch.stack([dx, abs_dx, is_blk, t_on, valid], dim=-1)
             body = self.geom_block(body, goals, edge_feats, goal_pad)
 
         key_pad = torch.zeros(bsz, keys.shape[1], dtype=torch.bool, device=z_tokens.device)

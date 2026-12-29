@@ -137,7 +137,9 @@ class LiveControllerRunner:
         gt = torch.from_numpy(goal_horizon.astype(np.float32)).unsqueeze(0)
         z = self.wm.encode(on)
         tx_n = (
-            self.wm.predict_probes(z)["tip_pos_rel"][:, :, 0] / self.env.cfg.goal_horizon.key_rel_x_scale_m
+            torch.from_numpy(
+                (obs[self.env.obs_layout.tip_x_rel] / self.env.cfg.goal_horizon.key_rel_x_scale_m).astype(np.float32)
+            ).unsqueeze(0)
             if self.policy.use_pairwise_geom
             else None
         )
