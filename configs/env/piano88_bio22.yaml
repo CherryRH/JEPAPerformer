@@ -189,7 +189,7 @@ obs_norm:
 goal_horizon:
   max_events: 8
   lookahead_sec: 0.60
-  max_hold_sec: 1.00
+  max_hold_sec: 1.80
   key_rel_x_scale_m: 0.1652
   black_key_rel_y_norm: 1.0
   white_key_rel_y_norm: 0.0

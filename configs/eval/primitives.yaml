@@ -12,7 +12,7 @@ eval:
     - "mixed_random"
   episodes_per_category: 4
   base_seed: 20260
-  episode_duration_sec: 4.5
+  episode_duration_sec: 6.5
   wrist_jitter_mm: 15.0
   onset_tol_sec: 0.050
   offset_tol_sec: 0.080

@@ -9,7 +9,7 @@ web_dist_dir: "web/dist"
 
 runtime:
   default_category: "mixed_random"
-  episode_duration_sec: 6.0
+  episode_duration_sec: 7.5
   base_seed: 30000
   stream_hz: 50.0
   onset_tol_sec: 0.050

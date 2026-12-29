@@ -1,4 +1,4 @@
-"""Task-agnostic keyboard motor primitive generator emitting Tier-1 KeyStrokeCommand streams."""
+"""Task-agnostic, high-contrast keyboard motor primitive generator emitting KeyStrokeCommands."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import numpy as np
 import yaml
 
 from src.contracts import KeyStrokeCommand
-from src.env import Piano88Bio22Env, load_env_config
+from src.env import Piano88Bio22Env
 
 DEFAULT_PRIMITIVES_CONFIG_PATH = Path("configs/data/primitives_base.yaml")
 PRIMITIVE_CATEGORIES = (
@@ -85,7 +85,7 @@ def sample_primitive_episode(
     category: str | None = None,
     duration_sec: float | None = None,
 ) -> PrimitiveEpisode:
-    """Sample a keyboard motor primitive sequence as pure KeyStrokeCommands (zero locked songs)."""
+    """Sample high-contrast keyboard motor primitive sequences (zero locked songs)."""
     if category is None:
         names = list(PRIMITIVE_CATEGORIES)
         probs = np.array([cfg.category_weights[k] for k in names], dtype=np.float64)
@@ -101,12 +101,16 @@ def sample_primitive_episode(
     def _add_cmd(midi: int, onset: float, dur: float, vel: float) -> None:
         m = int(np.clip(midi, m_lo, m_hi))
         k = env.midi_to_key[m]
+        max_d = max(0.05, total_dur - cfg.tail_sec * 0.5 - onset)
+        clipped_d = min(float(dur), max_d)
+        if clipped_d < 0.04:
+            return
         cmds.append(
             KeyStrokeCommand(
                 key_index=k.index,
                 midi=k.midi,
                 onset_sec=round(float(onset), 4),
-                duration_sec=round(float(dur), 4),
+                duration_sec=round(clipped_d, 4),
                 target_velocity=round(float(np.clip(vel, cfg.velocity_min, cfg.velocity_max)), 3),
             )
         )
@@ -114,73 +118,118 @@ def sample_primitive_episode(
     t = cfg.lead_in_sec
     end_limit = total_dur - cfg.tail_sec
     cur_center = anchor_midi
-    vel_levels = np.linspace(cfg.velocity_min, cfg.velocity_max, 4)
+    vel_ramp = np.linspace(cfg.velocity_min, cfg.velocity_max, 4)
 
     while t < end_limit:
-        ioi = float(rng.uniform(cfg.ioi_range[0], cfg.ioi_range[1]))
         mode = category
         if mode == "mixed_random":
             mode = str(rng.choice(PRIMITIVE_CATEGORIES[:4]))
 
         if mode == "velocity_gradients":
-            midi = int(cur_center + rng.integers(-span // 2, span // 2 + 1))
-            vel = float(rng.choice(vel_levels) + rng.uniform(-0.05, 0.05))
-            dur = float(rng.uniform(cfg.default_dur_range[0], min(cfg.default_dur_range[1], ioi * 0.85)))
-            _add_cmd(midi, t, dur, vel)
-            t += ioi
+            # Distinct dynamic contour on a fixed key or 2-note motif: crescendo, decrescendo, or pp<->ff accents
+            pattern = int(rng.integers(0, 3))
+            base_m = int(cur_center + rng.integers(-span // 2, span // 2 + 1))
+            use_motif = bool(rng.random() < 0.4)
+            motif = [base_m, int(np.clip(base_m + rng.choice([-2, 2, 4]), m_lo, m_hi))] if use_motif else [base_m]
+            if pattern == 0:
+                vels = list(vel_ramp)
+            elif pattern == 1:
+                vels = list(vel_ramp[::-1])
+            else:
+                vels = [cfg.velocity_min, cfg.velocity_max, cfg.velocity_min, cfg.velocity_max]
+            ioi = float(rng.uniform(cfg.ioi_range[0], cfg.ioi_range[1]))
+            dur = float(min(ioi * 0.72, rng.uniform(cfg.default_dur_range[0], cfg.default_dur_range[1])))
+            for i, v in enumerate(vels):
+                if t >= end_limit:
+                    break
+                _add_cmd(motif[i % len(motif)], t, dur, float(v))
+                t += ioi
+            t += 0.14
 
         elif mode == "duration_articulation":
-            midi = int(cur_center + rng.integers(-span // 2, span // 2 + 1))
-            vel = float(rng.uniform(cfg.velocity_min, cfg.velocity_max))
-            if rng.random() < 0.5:
-                dur = float(rng.uniform(cfg.staccato_dur_range[0], cfg.staccato_dur_range[1]))
-                step_dt = max(ioi, dur + 0.12)
-            else:
+            # Stark contrast: ultra-short staccato bursts vs long sustained holds (0.8-1.5s) vs seamless legato
+            sub = int(rng.integers(0, 3))
+            if sub == 0:
+                # Staccato burst (3 crisp short notes with clear silence gaps)
+                for _ in range(3):
+                    if t >= end_limit:
+                        break
+                    midi = int(cur_center + rng.integers(-span // 2, span // 2 + 1))
+                    dur = float(rng.uniform(cfg.staccato_dur_range[0], cfg.staccato_dur_range[1]))
+                    vel = float(rng.uniform(0.45, 0.85))
+                    _add_cmd(midi, t, dur, vel)
+                    t += dur + float(rng.uniform(0.18, 0.28))
+            elif sub == 1:
+                # Long sustained hold (0.80 - 1.50s)
+                midi = int(cur_center + rng.integers(-span // 2, span // 2 + 1))
                 dur = float(rng.uniform(cfg.legato_dur_range[0], cfg.legato_dur_range[1]))
-                step_dt = max(ioi, dur + 0.06)
-            _add_cmd(midi, t, dur, vel)
-            t += step_dt
+                vel = float(rng.uniform(0.40, 0.80))
+                _add_cmd(midi, t, dur, vel)
+                t += dur + 0.16
+            else:
+                # Seamless legato pair (second note starts right at release of first)
+                m1 = int(cur_center + rng.integers(-span // 2, span // 2 + 1))
+                m2 = int(np.clip(m1 + rng.choice([-3, -2, 2, 3, 4]), m_lo, m_hi))
+                d1 = float(rng.uniform(0.40, 0.75))
+                d2 = float(rng.uniform(0.45, 0.85))
+                vel = float(rng.uniform(0.45, 0.78))
+                _add_cmd(m1, t, d1, vel)
+                if t + d1 < end_limit:
+                    _add_cmd(m2, t + d1, d2, vel)
+                t += d1 + d2 + 0.16
 
         elif mode == "chords_polyphony":
-            n_notes = int(rng.integers(cfg.chord_size_range[0], cfg.chord_size_range[1] + 1))
             low_m = int(np.clip(cur_center - 3, m_lo, m_hi - cfg.chord_max_span_semitones))
-            # Pick distinct notes spaced by at least 2 semitones to avoid impossible adjacent collisions
             pool = list(range(low_m, min(m_hi, low_m + cfg.chord_max_span_semitones) + 1))
-            chosen: list[int] = []
             rng.shuffle(pool)
+            n_notes = int(rng.integers(cfg.chord_size_range[0], cfg.chord_size_range[1] + 1))
+            chosen: list[int] = []
             for m in pool:
                 if all(abs(m - c) >= 2 for c in chosen):
                     chosen.append(m)
                 if len(chosen) >= n_notes:
                     break
             chosen.sort()
-            vel = float(rng.uniform(cfg.velocity_min + 0.1, cfg.velocity_max))
-            base_dur = float(rng.uniform(cfg.default_dur_range[0] + 0.08, cfg.legato_dur_range[1]))
-            staggered = bool(rng.random() < cfg.stagger_prob) and len(chosen) >= 2
-            for idx, m in enumerate(chosen):
-                if staggered and idx > 0:
-                    off = float(rng.uniform(cfg.stagger_offset_range[0], cfg.stagger_offset_range[1]))
-                    _add_cmd(m, t + off, max(0.10, base_dur - off * 0.5), vel)
-                else:
-                    _add_cmd(m, t, base_dur, vel)
-            t += max(ioi, base_dur + 0.14)
+
+            if bool(rng.random() < cfg.stagger_prob) and len(chosen) >= 2:
+                # True pedal-point polyphony: hold anchor key 1.0-1.6s while another finger plays 3 short notes
+                anchor = chosen[0]
+                upper_pool = chosen[1:]
+                hold_dur = float(rng.uniform(1.00, 1.55))
+                _add_cmd(anchor, t, hold_dur, float(rng.uniform(0.50, 0.82)))
+                sub_t = t + float(rng.uniform(cfg.stagger_offset_range[0], cfg.stagger_offset_range[1]))
+                step_idx = 0
+                while sub_t < min(end_limit, t + hold_dur - 0.12) and step_idx < 3:
+                    um = upper_pool[step_idx % len(upper_pool)]
+                    sdur = float(rng.uniform(0.12, 0.24))
+                    _add_cmd(um, sub_t, sdur, float(rng.uniform(0.35, 0.88)))
+                    sub_t += float(rng.uniform(0.26, 0.38))
+                    step_idx += 1
+                t += hold_dur + 0.18
+            else:
+                # Sustained block chord (0.60 - 1.15s)
+                dur = float(rng.uniform(0.60, 1.15))
+                vel = float(rng.uniform(0.42, 0.88))
+                for m in chosen:
+                    _add_cmd(m, t, dur, vel)
+                t += dur + 0.20
 
         else:  # leaps_transitions
-            direction = -1 if (cur_center > (m_lo + m_hi) // 2 and rng.random() < 0.7) else (
-                1 if (cur_center < (m_lo + m_hi) // 2 and rng.random() < 0.7) else int(rng.choice([-1, 1]))
-            )
+            # Deliberate wide alternating leaps (7-15 semitones) with clear air-time for wrist pre-positioning
+            direction = -1 if cur_center > (m_lo + m_hi) // 2 else 1
             leap = int(rng.integers(cfg.leap_semitones_range[0], cfg.leap_semitones_range[1] + 1))
-            cur_center = int(np.clip(cur_center + direction * leap, m_lo + 3, m_hi - 3))
-            # Play 2-3 notes in the new hand position before leaping again
-            burst = int(rng.integers(2, 4))
-            for _ in range(burst):
+            target_center = int(np.clip(cur_center + direction * leap, m_lo + 3, m_hi - 3))
+            pair = [cur_center, target_center]
+            for i in range(4):
                 if t >= end_limit:
                     break
-                midi = int(cur_center + rng.integers(-3, 4))
-                vel = float(rng.uniform(cfg.velocity_min, cfg.velocity_max))
-                dur = float(rng.uniform(cfg.default_dur_range[0], cfg.default_dur_range[1]))
+                c_m = pair[i % 2]
+                midi = int(c_m + rng.integers(-2, 3))
+                dur = float(rng.uniform(0.18, 0.32))
+                vel = float(rng.uniform(0.45, 0.88))
                 _add_cmd(midi, t, dur, vel)
-                t += ioi
+                t += dur + float(rng.uniform(0.24, 0.36))
+            cur_center = target_center
 
     cmds.sort(key=lambda c: (c.onset_sec, c.key_index))
     init_wx = float(env.midi_to_key[anchor_midi].x)
