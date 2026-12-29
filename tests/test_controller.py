@@ -73,3 +73,41 @@ def test_goal_conditioned_controller_imagination_gradients_and_eval_smoke() -> N
     rep = evaluate_controller(lambda _o, _g: np.zeros(22, dtype=np.float32), mini_eval)
     assert "overall" in rep and "velocity_gradients" in rep["by_category"]
     assert 0.0 <= rep["overall"]["frame_f1"] <= 1.0
+
+
+def test_gru_controller_with_independent_finger_heads_and_history_warmup() -> None:
+    env_cfg = load_env_config()
+    wm_cfg = load_world_model_config("configs/world_model/wm_token_v4.yaml")
+    ctrl_cfg = load_controller_config("configs/controller/exec_v3_gru.yaml")
+    env = Piano88Bio22Env(cfg=env_cfg)
+
+    wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)
+    policy = GoalConditionedTokenController(ctrl_cfg.policy, wm_cfg.model.d_token)
+    assert policy.use_gru and policy.independent_finger_heads
+
+    bsz, horizon, k_hist = 4, 4, ctrl_cfg.policy.history_warmup_steps
+    o0 = torch.randn(bsz, env.obs_dim)
+    h_obs = torch.randn(bsz, k_hist, env.obs_dim)
+    h_g = torch.zeros(bsz, k_hist, env_cfg.goal_horizon.max_events, 7)
+    h_g[:, :, 0, 6] = 1.0
+    gs = torch.zeros(bsz, horizon, env_cfg.goal_horizon.max_events, 7)
+    gs[:, :, 0, 3] = 0.7
+    gs[:, :, 0, 6] = 1.0
+    td = torch.zeros(bsz, horizon, 15)
+    td[:, :, 7] = 1.0
+    ld = torch.zeros(bsz, horizon, 15)
+    tsv = torch.zeros(bsz, horizon, 15)
+    tsv[:, 1, 7] = 0.7
+    tdx = torch.zeros(bsz, horizon)
+    pa0 = torch.zeros(bsz, env.act_dim)
+
+    for p in wm.parameters():
+        p.requires_grad = False
+    loss, _ = compute_imagination_loss(
+        wm, policy, o0, gs, td, ld, tsv, tdx, ctrl_cfg.imag_loss,
+        prev_act0=pa0, hist_obs_norm=h_obs, hist_goals=h_g,
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in policy.body_gru.parameters())
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in policy.finger4_heads.parameters())

@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.contracts import KeyStrokeCommand, NoteEvent
-from src.controller.config import load_controller_config
+from src.controller.config import PolicyArchConfig, load_controller_config
 from src.controller.policy import GoalConditionedTokenController
 from src.data.primitives import PRIMITIVE_CATEGORIES, PrimitiveEpisode, load_primitives_config, sample_primitive_episode
 from src.env import Piano88Bio22Env, load_env_config
@@ -79,8 +79,15 @@ class LiveControllerRunner:
         self.policy: GoalConditionedTokenController | None = None
         self.obs_mean: np.ndarray | None = None
         self.obs_std: np.ndarray | None = None
+        self.hidden: torch.Tensor | None = None
         self.last_latency_ms: float = 0.0
         self.load_checkpoint(ckpt_path)
+
+    def reset_state(self) -> None:
+        if self.policy is not None:
+            self.hidden = self.policy.init_hidden(1, torch.device("cpu"))
+        else:
+            self.hidden = None
 
     def load_checkpoint(self, ckpt_path: str | Path) -> bool:
         p = Path(ckpt_path)
@@ -89,11 +96,15 @@ class LiveControllerRunner:
             self.exp_name = "no_checkpoint"
             self.wm = None
             self.policy = None
+            self.hidden = None
             return False
 
         ckpt = torch.load(p, map_location="cpu", weights_only=False)
         wm_cfg = load_world_model_config(ckpt["wm_config_path"])
-        ctrl_cfg = load_controller_config(self.ctrl_cfg_path)
+        if "policy_cfg" in ckpt:
+            pol_cfg = PolicyArchConfig(**ckpt["policy_cfg"])
+        else:
+            pol_cfg = load_controller_config(self.ctrl_cfg_path).policy
 
         wm = build_world_model(
             wm_cfg.model,
@@ -104,7 +115,7 @@ class LiveControllerRunner:
         wm.load_state_dict(ckpt["wm_state_dict"])
         wm.eval()
 
-        policy = GoalConditionedTokenController(ctrl_cfg.policy, wm_cfg.model.d_token)
+        policy = GoalConditionedTokenController(pol_cfg, wm_cfg.model.d_token)
         policy.load_state_dict(ckpt["policy_state_dict"])
         policy.eval()
 
@@ -114,6 +125,7 @@ class LiveControllerRunner:
         self.obs_std = ckpt["obs_std"].astype(np.float32)
         self.ckpt_path = str(p).replace("\\", "/")
         self.exp_name = str(ckpt.get("exp_name", p.parent.name))
+        self.reset_state()
         return True
 
     @torch.no_grad()
@@ -124,7 +136,8 @@ class LiveControllerRunner:
         on = torch.from_numpy(((obs - self.obs_mean) / self.obs_std).astype(np.float32)).unsqueeze(0)
         gt = torch.from_numpy(goal_horizon.astype(np.float32)).unsqueeze(0)
         z = self.wm.encode(on)
-        raw_act = self.policy(z, gt).squeeze(0).numpy()
+        act_t, self.hidden = self.policy.forward_with_state(z, gt, self.hidden)
+        raw_act = act_t.squeeze(0).numpy()
         self.last_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return raw_act
 
@@ -181,6 +194,7 @@ class WorkbenchSession:
     def reset_current_episode(self) -> dict[str, Any]:
         assert self.episode is not None
         self.obs = self.env.reset(initial_wrist_x=self.episode.initial_wrist_x)
+        self.runner.reset_state()
         self._matched_cmds.clear()
         self._extra_onsets = 0
         self._vel_errs.clear()

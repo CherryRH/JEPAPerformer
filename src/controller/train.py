@@ -133,6 +133,7 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
         ep_tips[0] = env.get_tip_positions() - np.array([env.get_wrist_qpos()[0], 0.0, 0.0], dtype=np.float32)
 
         with torch.no_grad():
+            hidden = policy.init_hidden(1, torch.device("cpu"))
             for t in range(n_steps):
                 t_sec = float(env.data.time)
                 wx = float(env.get_wrist_qpos()[0])
@@ -142,7 +143,8 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
                 o_norm = torch.from_numpy(((obs - obs_mean) / obs_std).astype(np.float32)).unsqueeze(0)
                 g_t = torch.from_numpy(goal).unsqueeze(0)
                 z = wm.encode(o_norm)
-                raw_act = policy(z, g_t).squeeze(0).numpy()
+                act_t, hidden = policy.forward_with_state(z, g_t, hidden)
+                raw_act = act_t.squeeze(0).numpy()
                 if noise_std > 0.0:
                     raw_act = np.clip(raw_act + rng.normal(0.0, noise_std, size=raw_act.shape).astype(np.float32), -1.0, 1.0)
                 ep_act[t] = raw_act
@@ -203,12 +205,19 @@ def compute_imagination_loss(
     target_dx: torch.Tensor,
     loss_cfg: ImagLossConfig,
     prev_act0: torch.Tensor | None = None,
+    hist_obs_norm: torch.Tensor | None = None,
+    hist_goals: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Differentiable H-step latent imagination loss optimizing GoalConditionedTokenController."""
     bsz, horizon, _, _ = goal_seq.shape
     device = obs0_norm.device
 
     with torch.no_grad():
+        hidden = policy.init_hidden(bsz, device, obs0_norm.dtype)
+        if policy.use_gru and hist_obs_norm is not None and hist_goals is not None and hist_obs_norm.shape[1] > 0:
+            for k in range(hist_obs_norm.shape[1]):
+                z_k = wm.encode(hist_obs_norm[:, k])
+                _, hidden = policy.forward_with_state(z_k, hist_goals[:, k], hidden)
         z = wm.encode(obs0_norm)
 
     steps = torch.arange(horizon, device=device, dtype=torch.float32)
@@ -228,7 +237,7 @@ def compute_imagination_loss(
     abd_indices = (5, 7, 10, 13, 16, 19)
 
     for h in range(horizon):
-        act = policy(z, goal_seq[:, h])
+        act, hidden = policy.forward_with_state(z, goal_seq[:, h], hidden)
         z = wm.predict_step(z, act)
         probes = wm.predict_probes(z)
         w = h_w[h]
@@ -458,9 +467,11 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
         # 2. Optimize Controller via Differentiable Latent Imagination (WM frozen)
         hi = cfg.dyna.imag_horizon
         si = cfg.dyna.imag_window_stride
+        k_hist = cfg.policy.history_warmup_steps if cfg.policy.use_gru else 0
         io0, ipa0, ig, itd, ild, itsv, itdx = [], [], [], [], [], [], []
+        ih_obs, ih_g = [], []
         for e in range(n_ep):
-            for t0 in range(0, t_plus_1 - 1 - hi, si):
+            for t0 in range(k_hist, t_plus_1 - 1 - hi, si):
                 o0_r = replay["obs"][e, t0]
                 io0.append((o0_r - obs_mean) / obs_std)
                 ipa0.append(replay["actions"][e, t0 - 1] if t0 > 0 else np.zeros(env.act_dim, dtype=np.float32))
@@ -469,8 +480,11 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                 ild.append(replay["onset_lead"][e, t0 : t0 + hi])
                 itsv.append(replay["target_strike_vel"][e, t0 : t0 + hi])
                 itdx.append(replay["target_dx"][e, t0 : t0 + hi])
+                if k_hist > 0:
+                    ih_obs.append((replay["obs"][e, t0 - k_hist : t0] - obs_mean) / obs_std)
+                    ih_g.append(replay["goals"][e, t0 - k_hist : t0])
 
-        imag_ds = TensorDataset(
+        tensors = [
             torch.from_numpy(np.stack(io0, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(ipa0, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(ig, axis=0).astype(np.float32)),
@@ -478,7 +492,12 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
             torch.from_numpy(np.stack(ild, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(itsv, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(itdx, axis=0).astype(np.float32)),
-        )
+        ]
+        if k_hist > 0:
+            tensors.append(torch.from_numpy(np.stack(ih_obs, axis=0).astype(np.float32)))
+            tensors.append(torch.from_numpy(np.stack(ih_g, axis=0).astype(np.float32)))
+
+        imag_ds = TensorDataset(*tensors)
         imag_loader = DataLoader(imag_ds, batch_size=cfg.dyna.imag_batch_size, shuffle=True, drop_last=True)
 
         wm.eval()
@@ -489,9 +508,13 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
         n_im = 0
         for _ in range(cfg.dyna.imag_epochs_per_round):
             for batch in imag_loader:
-                o0, pa0, gs, td, ld, tsv, tdx = [x.to(dev) for x in batch]
+                batch_dev = [x.to(dev) for x in batch]
+                o0, pa0, gs, td, ld, tsv, tdx = batch_dev[:7]
+                h_obs = batch_dev[7] if k_hist > 0 else None
+                h_g = batch_dev[8] if k_hist > 0 else None
                 loss, st = compute_imagination_loss(
-                    wm, policy, o0, gs, td, ld, tsv, tdx, cfg.imag_loss, prev_act0=pa0
+                    wm, policy, o0, gs, td, ld, tsv, tdx, cfg.imag_loss,
+                    prev_act0=pa0, hist_obs_norm=h_obs, hist_goals=h_g,
                 )
                 opt_pol.zero_grad()
                 loss.backward()
@@ -520,12 +543,20 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
             pol_eval.load_state_dict({k: v.detach().cpu() for k, v in policy.state_dict().items()})
             pol_eval.eval()
 
+            eval_steps_per_ep = int(round(eval_cfg.episode_duration_sec * env.control_hz))
+            eval_state: dict[str, Any] = {"step": 0, "hidden": None}
+
             @torch.no_grad()
             def _act_fn(obs_np: np.ndarray, goal_np: np.ndarray) -> np.ndarray:
+                if eval_state["step"] % eval_steps_per_ep == 0:
+                    eval_state["hidden"] = pol_eval.init_hidden(1, torch.device("cpu"))
                 on = torch.from_numpy(((obs_np - obs_mean) / obs_std).astype(np.float32)).unsqueeze(0)
                 gt = torch.from_numpy(goal_np.astype(np.float32)).unsqueeze(0)
                 z_e = wm_eval.encode(on)
-                return pol_eval(z_e, gt).squeeze(0).numpy()
+                act_t, next_h = pol_eval.forward_with_state(z_e, gt, eval_state["hidden"])
+                eval_state["hidden"] = next_h
+                eval_state["step"] += 1
+                return act_t.squeeze(0).numpy()
 
             ev_rep = evaluate_controller(_act_fn, eval_cfg)
             ov = ev_rep["overall"]
@@ -539,11 +570,14 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
     train_sec = round(time.perf_counter() - t_start, 2)
     out_dir = Path(cfg.checkpoint_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    from dataclasses import asdict
+
     torch.save(
         {
             "exp_name": cfg.exp_name,
             "wm_state_dict": wm.state_dict(),
             "policy_state_dict": policy.state_dict(),
+            "policy_cfg": asdict(cfg.policy),
             "obs_mean": obs_mean,
             "obs_std": obs_std,
             "wm_config_path": cfg.wm_config_path,

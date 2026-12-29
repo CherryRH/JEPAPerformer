@@ -16,6 +16,9 @@ class PolicyArchConfig:
     n_layers: int
     ffn_mult: int
     dropout: float
+    use_gru: bool = False
+    independent_finger_heads: bool = False
+    history_warmup_steps: int = 0
 
 
 @dataclass(frozen=True)
@@ -100,6 +103,9 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
             n_layers=int(p["n_layers"]),
             ffn_mult=int(p["ffn_mult"]),
             dropout=float(p["dropout"]),
+            use_gru=bool(p.get("use_gru", False)),
+            independent_finger_heads=bool(p.get("independent_finger_heads", False)),
+            history_warmup_steps=int(p.get("history_warmup_steps", 0)),
         ),
         dyna=DynaConfig(
             seed=int(d["seed"]),
