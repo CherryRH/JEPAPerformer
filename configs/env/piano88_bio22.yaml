@@ -1,0 +1,196 @@
+# 88-Key Concert Piano + 22-DoF Shadow-Isomorphic Dexterous Hand (bio22)
+
+simulation:
+  control_hz: 50.0
+  physics_dt: 0.002
+  gravity: [0.0, 0.0, -9.81]
+  integrator: "implicitfast"
+
+keyboard:
+  n_keys: 88
+  midi_start: 21
+  white_pitch_m: 0.0236
+  white_center_index: 25.5
+  default_wrist_midi: 64
+  local_key_window: 15
+  white_key:
+    max_angle_rad: 0.082
+    stiffness: 1.15
+    damping: 0.026
+    springref: -0.045
+    armature: 0.00018
+    mass: 0.045
+    pivot_y: 0.075
+    pivot_z: 0.010
+    geom_pos: [0.0, -0.075, 0.0]
+    geom_size: [0.0108, 0.075, 0.010]
+    friction: [0.18, 0.004, 0.0001]
+    solref: [0.006, 1.0]
+    solreflimit: [0.008, 1.0]
+  black_key:
+    max_angle_rad: 0.085
+    stiffness: 0.85
+    damping: 0.022
+    springref: -0.028
+    armature: 0.00015
+    mass: 0.025
+    pivot_y: 0.075
+    pivot_z: 0.025
+    geom_pos: [0.0, -0.0475, 0.0]
+    geom_size: [0.0056, 0.0475, 0.007]
+    friction: [0.18, 0.004, 0.0001]
+    solref: [0.006, 1.0]
+    solreflimit: [0.008, 1.0]
+
+events:
+  note_on_depth: 0.56
+  note_off_depth: 0.34
+  vel_reset_depth: 0.05
+  vel_track_depth: 0.08
+  strike_vel_min_rad_s: 0.8
+  strike_vel_max_rad_s: 6.4
+  norm_vel_min: 0.10
+  norm_vel_max: 1.00
+
+hand:
+  hand_type: "bio22"
+  wrist_origin: [0.0, -0.154, 0.074]
+  wrist_x_range: [-0.615, 0.615]
+  wrist_y_range: [-0.016, 0.088]
+  wrist_z_range: [-0.016, 0.038]
+  wrist_roll_range: [-0.24, 0.24]
+  wrist_pitch_range: [-0.20, 0.20]
+  wrist_reset_clip: [-0.58, 0.58]
+  reset_wrist_jitter_m: 0.04
+  reset_finger_noise_rad: 0.008
+  tip_friction: [0.22, 0.004, 0.0001]
+  tip_solref: [0.005, 1.0]
+  wrist_actuators:
+    x:     {kp: 280.0, kv: 26.0, force: 36.0, damping: 2.6, armature: 0.02}
+    y:     {kp: 260.0, kv: 24.0, force: 30.0, damping: 2.4, armature: 0.02}
+    z:     {kp: 180.0, kv: 18.0, force: 24.0, damping: 1.8, armature: 0.01}
+    roll:  {kp: 6.0,   kv: 0.55, force: 3.2,  damping: 0.12, armature: 0.003}
+    pitch: {kp: 6.0,   kv: 0.55, force: 3.2,  damping: 0.12, armature: 0.003}
+  thumb:
+    rest_pose: [0.0, 0.14, 0.0, 0.16, 0.56]
+    ctrl_ranges:
+      cmc_abd:  [-0.22, 0.48]
+      cmc_flex: [-0.20, 0.36]
+      mcp_abd:  [-0.20, 0.25]
+      mcp_flex: [-0.20, 0.66]
+      ip:       [0.10, 0.85]
+    joint_ranges:
+      cmc_abd:  [-0.22, 0.48]
+      cmc_flex: [-0.20, 0.65]
+      mcp_abd:  [-0.20, 0.25]
+      mcp_flex: [-0.25, 0.85]
+      ip:       [0.10, 1.15]
+    actuators:
+      cmc_abd:  {kp: 2.6, kv: 0.065, force: 1.10, damping: 0.012, armature: 0.0005}
+      cmc_flex: {kp: 2.8, kv: 0.075, force: 1.35, damping: 0.012, armature: 0.0005}
+      mcp_abd:  {kp: 2.2, kv: 0.055, force: 0.95, damping: 0.010, armature: 0.0004}
+      mcp_flex: {kp: 2.8, kv: 0.075, force: 1.35, damping: 0.012, armature: 0.0005}
+      ip:       {kp: 1.9, kv: 0.055, force: 0.85, damping: 0.008, armature: 0.0004}
+  fingers_4:
+    - index: 1
+      prefix: "ff"
+      name: "index"
+      knuckle_x_white_units: -1.0
+      knuckle_yz: [0.055, 0.000]
+      l1: 0.042
+      l2: 0.040
+      r1: 0.0060
+      r2: 0.0054
+      r_tip: 0.0056
+      abd_range: [-0.30, 0.30]
+      rest_mcp: 0.24
+      rest_pip: 0.74
+      strike_mcp: 0.72
+      strike_pip: 0.68
+    - index: 2
+      prefix: "mf"
+      name: "middle"
+      knuckle_x_white_units: 0.0
+      knuckle_yz: [0.059, 0.002]
+      l1: 0.045
+      l2: 0.042
+      r1: 0.0061
+      r2: 0.0055
+      r_tip: 0.0056
+      abd_range: [-0.28, 0.28]
+      rest_mcp: 0.25
+      rest_pip: 0.75
+      strike_mcp: 0.70
+      strike_pip: 0.66
+    - index: 3
+      prefix: "rf"
+      name: "ring"
+      knuckle_x_white_units: 1.0
+      knuckle_yz: [0.055, 0.000]
+      l1: 0.042
+      l2: 0.040
+      r1: 0.0058
+      r2: 0.0052
+      r_tip: 0.0054
+      abd_range: [-0.28, 0.28]
+      rest_mcp: 0.24
+      rest_pip: 0.74
+      strike_mcp: 0.72
+      strike_pip: 0.68
+    - index: 4
+      prefix: "lf"
+      name: "pinky"
+      knuckle_x_white_units: 2.0
+      knuckle_yz: [0.056, -0.005]
+      l1: 0.036
+      l2: 0.035
+      r1: 0.0053
+      r2: 0.0048
+      r_tip: 0.0050
+      abd_range: [-0.45, 0.22]
+      rest_mcp: 0.24
+      rest_pip: 0.72
+      strike_mcp: 0.78
+      strike_pip: 0.66
+  finger4_actuators:
+    mcp_abd:  {kp: 2.4, kv: 0.060, force: 0.95, damping: 0.012, armature: 0.0005}
+    mcp_flex: {kp: 2.8, kv: 0.075, force: 1.35, damping: 0.012, armature: 0.0006, joint_range: [-0.30, 0.98], ctrl_range: [-0.28, 0.95]}
+    pip:      {kp: 1.9, kv: 0.055, force: 0.85, damping: 0.008, armature: 0.0004, joint_range: [0.15, 1.35], ctrl_range: [0.18, 1.30]}
+
+action_decode:
+  wrist_dx_scale: 0.022
+  wrist_x_clip: [-0.60, 0.60]
+  wrist_y_center: 0.028
+  wrist_y_scale: 0.046
+  wrist_y_clip: [-0.016, 0.086]
+  wrist_z_center: 0.002
+  wrist_z_scale: 0.022
+  wrist_z_clip: [-0.016, 0.036]
+  wrist_roll_scale: 0.20
+  wrist_pitch_scale: 0.16
+  thumb_scales:
+    cmc_abd:  {center: 0.00, scale: 0.45, clip: [-0.22, 0.48]}
+    cmc_flex: {center: 0.10, scale: 0.25, clip: [-0.20, 0.36]}
+    mcp_abd:  {center: 0.00, scale: 0.22, clip: [-0.20, 0.25]}
+    mcp_flex: {center: 0.24, scale: 0.42, clip: [-0.20, 0.66]}
+    ip:       {center: 0.46, scale: 0.34, clip: [0.10, 0.85]}
+  finger4_mcp_extra_span: 0.15
+  finger4_mcp_clip: [-0.25, 0.94]
+  finger4_pip_scale: 0.30
+  finger4_pip_clip: [0.22, 1.25]
+
+obs_norm:
+  tip_height_offset_m: 0.020
+  force_scale_n: 3.0
+  key_vel_scale_rad_s: 6.0
+  key_vel_clip: [-1.5, 1.5]
+  tip_z_vel_clip: [-2.0, 2.0]
+
+goal_horizon:
+  max_events: 8
+  lookahead_sec: 0.60
+  max_hold_sec: 1.00
+  key_rel_x_scale_m: 0.1652
+  black_key_rel_y_norm: 1.0
+  white_key_rel_y_norm: 0.0
+  past_grace_sec: 0.04

@@ -1,65 +1,37 @@
-# JEPA Performer
+# JEPAPerformer
 
-轻量级 **MuJoCo 88 键音乐会钢琴仿真 + 自监督 JEPA 世界模型 + 无专家具身演奏** 研究项目，内置 3D Web 可视化工作台与实时物理触发钢琴音频合成。
+以**具身灵巧手世界模型**为核心的 MuJoCo 88 键音乐会钢琴动作执行研究项目。系统将**演奏意图规划（Tier 1）**与**具身动作实施（Tier 2）**解耦，当前主线聚焦 Tier 2：让灵巧手在无固定曲目绑定的前提下，具备物理理解力、自身理解力与动作间高效衔接能力。
 
-- 当前架构与张量契约：[docs/JEPA_ARCHITECTURE.md](docs/JEPA_ARCHITECTURE.md)
-- 工程规范与常用命令：[AGENTS.md](AGENTS.md)
-- 历史演进归档：[docs/HISTORY.md](docs/HISTORY.md)
+- 工程铁律与工作流：[AGENTS.md](AGENTS.md)
+- 当前活跃周报：[docs/weekly/2026-W53.md](docs/weekly/2026-W53.md)
 
-## 当前实现概览
-
-1. **88 键全尺寸 MuJoCo 钢琴（A0–C8）+ 可插拔灵巧右手**
-   - **`bio22`（默认）**：22-DoF 仿生右手（腕部 5-DoF + 拇指 5-DoF + 其余四指各 3-DoF 含独立外展），`136D` 平移等变观测、`22D` 归一化动作，预留 `shadow22` 插槽；
-   - **`legacy16`（兼容基线）**：16-DoF 简易右手（腕部 4-DoF + 拇/小指外展 2-DoF + 五指屈伸 10-DoF），`77D` 观测。
-2. **程序化训练课程 + 留出评测曲库**
-   - 训练曲库（[curriculum.py](jepa_performer/instruments/piano_88key/curriculum.py)）：12 大小调程序化生成连奏、分解和弦、柱式和弦、琶音，训练过程零评测曲泄露；
-   - 评测曲库（[hanon.py](jepa_performer/instruments/piano_88key/hanon.py)）：14 首固定评测曲（Hanon No.1–20 + 黑键移调与和弦/旋律混合曲），输出 `218D` 手心等变乐谱特征。
-3. **INTACT-Zero 模型与三种可选骨干（[intact_zero_88.py](jepa_performer/jepa/intact_zero_88.py)）**
-   - 自监督 `SADL + Roll-JEPA + 物理探针 + 逆动力学`，配合 Hindsight 意图对齐与可微潜空间想象（自动检测 `CUDA / Intel XPU / CPU` + 多进程 MuJoCo 采样）；
-   - `--arch` 支持三种并行骨干：`mlp`（残差 MLP）、`token`（Token Cross-Attention 编码与意图头）、`token_v2`（当前默认检查点：在 `token` 基础上使用分指隔离动作头与指尖防撞间距约束）。
-   - 另保留 `legacy16` PPO 兼容基线（[pretrain_88.py](jepa_performer/jepa/pretrain_88.py) + [train_rl_88.py](jepa_performer/jepa/train_rl_88.py)）。
-4. **统一评测模块与 3D Web 工作台**
-   - [benchmark.py](jepa_performer/jepa/benchmark.py) 通过 `@register_suite` 统一集成 `eval`（多扰动严格指标 + 误触分类）、`diag`（世界模型与逆动力学诊断）和 `biomech`（指尖间距、挤压率、交叉率、闲置指速度、侧摆幅值）；
-   - FastAPI + WebSocket 实时同步 MuJoCo 至 Three.js 60fps 3D 视口 + Web Audio 合成（[run_workbench.py](run_workbench.py)）。
-
-## 快速开始
-
-```powershell
-# 1. 安装依赖（Windows PowerShell 5.1 使用 .venv 与 npm.cmd）
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-cd web; npm.cmd install; npm.cmd run build; cd ..
-
-# 2. 运行单元测试
-.\.venv\Scripts\pytest.exe -v tests/
-
-# 3. 训练（可选 --arch mlp | token | token_v2）
-.\.venv\Scripts\python.exe -m jepa_performer.jepa.intact_zero_88 --arch token_v2 --rounds 16 --workers 8 --onset-lead-steps 1
-
-# 4. 统一评测与横向对比
-.\.venv\Scripts\python.exe -m jepa_performer.jepa.benchmark --tag my_run --suites eval,diag,biomech
-.\.venv\Scripts\python.exe -m jepa_performer.jepa.benchmark --compare e3 e4a e4b
-
-# 5. 启动 3D Web 工作台
-.\.venv\Scripts\python.exe run_workbench.py --host 127.0.0.1 --port 8000
-```
-
-## 项目结构
+## 仓库路由
 
 ```text
 JEPAPerformer/
-├── AGENTS.md                        # 工程边界、环境命令与实验纪律
-├── docs/
-│   ├── JEPA_ARCHITECTURE.md         # 当前实现架构与张量契约
-│   ├── HISTORY.md                   # 历史演进归档
-│   └── research/                    # 独立研究笔记归档
-├── jepa_performer/
-│   ├── core/                        # 乐器抽象 BaseInstrumentEnv 与录制器
-│   ├── instruments/
-│   │   ├── registry.py              # 乐器注册表
-│   │   └── piano_88key/             # 88 键钢琴 MJCF、bio22/legacy16 手部、课程、评测曲库
-│   ├── jepa/                        # intact_zero_88、losses、benchmark、eval_88、diagnose_88
-│   └── server/app.py                # FastAPI + WebSocket 工作台服务
-├── web/                             # Three.js 3D 视口 + Web Audio 钢琴合成器
-├── tests/                           # 物理可达性、模型前向/反向、指标与服务端测试
-└── run_workbench.py                 # 工作台启动入口
+├── AGENTS.md                 # 工程规范、零魔法数字红线与交付自检
+├── configs/                  # 唯一参数配置源（物理、模型、控制、评测）
+│   └── env/piano88_bio22.yaml
+├── src/
+│   ├── contracts/            # Tier 1 / Tier 2 解耦契约（MotorCommand / GoalHorizon）
+│   └── env/                  # 88 键 MuJoCo 钢琴 + bio22 22-DoF 灵巧手仿真
+├── eval/                     # 只读泛化评测套件（受保护，禁止刷分修改）
+├── tests/                    # 契约单元测试与物理可达性/力度回归测试
+├── web/                      # Three.js 3D 可视化前端
+└── docs/weekly/              # 活跃周报与 archive/ 历史周报归档
 ```
+
+## 常用命令（Windows PowerShell 5.1）
+
+```powershell
+# 安装依赖
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# 运行单元测试与物理回归测试
+.\.venv\Scripts\pytest.exe -v tests/
+```
+
+## 核心接口契约
+
+- **输入（Tier 1 → Tier 2）**：`list[KeyStrokeCommand]`（键位、起音时间、保持时值、目标力度），经 `encode_goal_horizon()` 投影为手心平移等变 `(max_events, 7)` 连续前瞻张量。
+- **物理环境（`src/env/`）**：88 键（A0–C8）+ `bio22` 22-DoF 仿生右手，`136D` 平移等变 Markov 观测、`22D` 归一化动作，内置琴键击键峰值角速度物理力度传感与 `snapshot()/restore()`。
