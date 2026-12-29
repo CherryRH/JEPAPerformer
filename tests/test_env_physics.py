@@ -112,7 +112,12 @@ def _align_finger_hover(env: Piano88Bio22Env, midi: int, fi: int, wy_norm: float
 
 def test_all_five_fingers_reach_and_release_white_and_black_keys() -> None:
     """Physics regression: all 5 bio22 fingers must trigger & cleanly release both white & black keys."""
-    env = Piano88Bio22Env()
+    from dataclasses import replace
+    from src.env import load_env_config
+
+    base_cfg = load_env_config()
+    cfg_with_black = replace(base_cfg, keyboard=replace(base_cfg.keyboard, enable_black_keys=True))
+    env = Piano88Bio22Env(cfg=cfg_with_black)
     test_keys = [(64, -0.48, 0.0), (66, 0.95, 0.50)]  # E4 white, F#4 black
 
     for midi, wy_norm, wz_norm in test_keys:
@@ -185,3 +190,12 @@ def test_strike_velocity_distinguishes_soft_vs_hard_keystroke() -> None:
     hard_raw, hard_norm = _run_strike(ramp_steps=1)
     assert hard_raw > soft_raw * 1.5, f"Expected hard ({hard_raw:.2f}) >> soft ({soft_raw:.2f})"
     assert hard_norm > soft_norm + 0.15, f"Expected hard_norm ({hard_norm:.2f}) > soft_norm ({soft_norm:.2f})"
+
+
+def test_white_keys_only_mode_hides_black_keys_from_scene() -> None:
+    env = Piano88Bio22Env()
+    assert not env.cfg.keyboard.enable_black_keys
+    desc = env.get_scene_descriptor()
+    key_bodies = [b for b in desc["bodies"] if b["key_index"] is not None]
+    assert len(key_bodies) == 52
+    assert all(not env.key_is_black[b["key_index"]] for b in key_bodies)

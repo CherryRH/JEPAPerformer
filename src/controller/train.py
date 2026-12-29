@@ -17,6 +17,8 @@ from torch.utils.data import DataLoader, TensorDataset
 from eval.primitive_eval import evaluate_controller, load_primitive_eval_config
 from src.contracts import KeyStrokeCommand, NoteEvent
 from src.controller.config import ControllerConfig, ImagLossConfig, load_controller_config
+from src.controller.critic import CriticConfig, TwinQLatentCritic
+from src.controller.mpc import LatentMPCPlanner, MPCConfig
 from src.controller.policy import GoalConditionedTokenController
 from src.data.primitives import load_primitives_config, sample_primitive_episode
 from src.env import Piano88Bio22Env, load_env_config
@@ -77,6 +79,63 @@ def build_hindsight_commands(
             )
     cmds.sort(key=lambda c: (c.onset_sec, c.key_index))
     return cmds
+
+
+def _compute_real_step_reward(
+    commands: list[KeyStrokeCommand],
+    matched_cmds: set[int],
+    res: Any,
+    raw_act: np.ndarray,
+    prev_act: np.ndarray,
+    critic_cfg: CriticConfig,
+    min_tip_sep_m: float,
+    onset_tol_sec: float = 0.050,
+) -> float:
+    """Exact real MuJoCo physical reward (zero world-model approximation error)."""
+    t_now = float(res.time)
+    n_keys = len(res.key_depths)
+    target_mask = np.zeros(n_keys, dtype=bool)
+    for cmd in commands:
+        if cmd.onset_sec <= t_now <= cmd.onset_sec + cmd.duration_sec:
+            target_mask[cmd.key_index] = True
+
+    depths = res.key_depths
+    r_hit = float(depths[target_mask].mean()) if np.any(target_mask) else 0.0
+    r_wrong = float(depths[~target_mask].sum())
+
+    n_matched = 0
+    vel_err_sum = 0.0
+    n_extra = 0
+    for ev in res.note_events:
+        if ev.type != "note_on":
+            continue
+        hit_idx = None
+        for idx, cmd in enumerate(commands):
+            if idx in matched_cmds or cmd.key_index != ev.key_index:
+                continue
+            if abs(ev.time - cmd.onset_sec) <= onset_tol_sec:
+                hit_idx = idx
+                break
+        if hit_idx is not None:
+            matched_cmds.add(hit_idx)
+            n_matched += 1
+            vel_err_sum += abs(float(ev.velocity) - float(commands[hit_idx].target_velocity))
+        else:
+            n_extra += 1
+
+    smooth_pen = float(np.mean((raw_act - prev_act) ** 2))
+    sep = np.diff(res.tip_positions[:, 0])
+    col_pen = float(np.mean(np.maximum(0.0, min_tip_sep_m - sep) ** 2)) * 1000.0
+
+    return (
+        critic_cfg.r_hit * r_hit
+        - critic_cfg.r_wrong * r_wrong
+        + critic_cfg.r_onset * float(n_matched)
+        - critic_cfg.r_vel * vel_err_sum
+        - critic_cfg.r_extra * float(n_extra)
+        - critic_cfg.r_smooth * smooth_pen
+        - critic_cfg.r_col * col_pen
+    )
 
 
 def _compute_local_targets(
@@ -162,7 +221,7 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
     lead_sec = ctrl_cfg.dyna.onset_lead_steps * env.control_dt
 
     obs_list, act_list, goal_list, hs_goal_list = [], [], [], []
-    tip_list, force_list, svel_list = [], [], []
+    tip_list, force_list, svel_list, rew_list = [], [], [], []
     td_list, lead_list, tsvel_list, tdx_list = [], [], [], []
 
     for ep_seed in seeds:
@@ -173,11 +232,12 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
 
         ep_obs = np.zeros((n_steps + 1, env.obs_dim), dtype=np.float32)
         ep_act = np.zeros((n_steps, env.act_dim), dtype=np.float32)
-        ep_goal = np.zeros((n_steps, max_ev, ctrl_cfg.policy.goal_dim), dtype=np.float32)
+        ep_goal = np.zeros((n_steps + 1, max_ev, ctrl_cfg.policy.goal_dim), dtype=np.float32)
         ep_hs_goal = np.zeros((n_steps, max_ev, ctrl_cfg.policy.goal_dim), dtype=np.float32)
         ep_tips = np.zeros((n_steps + 1, 5, 3), dtype=np.float32)
         ep_forces = np.zeros((n_steps + 1, 5), dtype=np.float32)
         ep_svel = np.zeros((n_steps + 1, win), dtype=np.float32)
+        ep_rew = np.zeros(n_steps, dtype=np.float32)
         ep_td = np.zeros((n_steps, win), dtype=np.float32)
         ep_lead = np.zeros((n_steps, win), dtype=np.float32)
         ep_tsvel = np.zeros((n_steps, win), dtype=np.float32)
@@ -185,6 +245,8 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
         ep_times = np.zeros(n_steps, dtype=np.float32)
         ep_wx = np.zeros(n_steps, dtype=np.float32)
         ep_events: list[NoteEvent] = []
+        matched_cmds: set[int] = set()
+        prev_raw_act = np.zeros(env.act_dim, dtype=np.float32)
 
         ep_obs[0] = obs
         ep_tips[0] = env.get_tip_positions() - np.array([env.get_wrist_qpos()[0], 0.0, 0.0], dtype=np.float32)
@@ -215,6 +277,17 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
                 ep_act[t] = raw_act
 
                 res = env.step_normalized(raw_act)
+                ep_rew[t] = _compute_real_step_reward(
+                    ep.commands,
+                    matched_cmds,
+                    res,
+                    raw_act,
+                    prev_raw_act,
+                    ctrl_cfg.critic,
+                    ctrl_cfg.imag_loss.min_tip_sep_m,
+                )
+                prev_raw_act = raw_act.copy()
+
                 obs = res.obs
                 ep_obs[t + 1] = obs
                 wx_next = float(res.wrist_qpos[0])
@@ -235,6 +308,10 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
                 ep_tsvel[t] = tsv
                 ep_tdx[t] = tdx
 
+            ep_goal[n_steps] = env.encode_goal_horizon(
+                ep.commands, current_time=float(env.data.time), wrist_x=float(env.get_wrist_qpos()[0])
+            )
+
         hs_cmds = build_hindsight_commands(
             ep_events,
             end_time_sec=float(env.data.time),
@@ -250,6 +327,7 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
         tip_list.append(ep_tips)
         force_list.append(ep_forces)
         svel_list.append(ep_svel)
+        rew_list.append(ep_rew)
         td_list.append(ep_td)
         lead_list.append(ep_lead)
         tsvel_list.append(ep_tsvel)
@@ -263,6 +341,7 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
         "tip_pos_rel": np.stack(tip_list, axis=0),
         "forces": np.stack(force_list, axis=0),
         "local_strike_vel": np.stack(svel_list, axis=0),
+        "rewards": np.stack(rew_list, axis=0),
         "target_depths": np.stack(td_list, axis=0),
         "onset_lead": np.stack(lead_list, axis=0),
         "target_strike_vel": np.stack(tsvel_list, axis=0),
@@ -442,13 +521,20 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
     wm.load_state_dict(ckpt["model_state_dict"])
 
     policy = GoalConditionedTokenController(cfg.policy, wm_cfg.model.d_token).to(dev)
+    critic: TwinQLatentCritic | None = None
+    opt_critic: torch.optim.Optimizer | None = None
+    if cfg.critic.enabled:
+        critic = TwinQLatentCritic(wm_cfg.model.d_token, cfg.policy.goal_dim, env.act_dim, cfg.critic).to(dev)
+        opt_critic = torch.optim.AdamW(critic.parameters(), lr=cfg.critic.lr, weight_decay=cfg.dyna.imag_weight_decay)
+
     opt_wm = torch.optim.AdamW(wm.parameters(), lr=cfg.dyna.wm_lr, weight_decay=wm_cfg.train.weight_decay)
     opt_hs = torch.optim.AdamW(policy.parameters(), lr=cfg.dyna.hindsight_lr, weight_decay=cfg.dyna.imag_weight_decay)
     opt_pol = torch.optim.AdamW(policy.parameters(), lr=cfg.dyna.imag_lr, weight_decay=cfg.dyna.imag_weight_decay)
 
+    c_params = critic.count_parameters() if critic is not None else 0
     print(
         f"[{cfg.exp_name}] wm_params={wm.count_parameters():,} policy_params={policy.count_parameters():,} "
-        f"rounds={cfg.dyna.rounds} device={dev}"
+        f"critic_params={c_params:,} rounds={cfg.dyna.rounds} device={dev}"
     )
 
     stage_a_data = None
@@ -611,7 +697,54 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                     hs_cnt += 1
             hs_loss_val = hs_sum / max(1, hs_cnt)
 
-        # 2. Optimize Controller via Differentiable Latent Imagination (WM frozen)
+        # 1c. Train Twin-Q Latent Critic on exact real MuJoCo rewards (zero WM blur)
+        critic_loss_val = 0.0
+        if critic is not None and opt_critic is not None:
+            o_t = (replay["obs"][:, :-1].reshape(-1, env.obs_dim) - obs_mean) / obs_std
+            o_tp1 = (replay["obs"][:, 1:].reshape(-1, env.obs_dim) - obs_mean) / obs_std
+            tx_tp1 = replay["obs"][:, 1:, lo.tip_x_rel].reshape(-1, 5) / x_scale
+            g_t = replay["goals"][:, :-1].reshape(-1, env_cfg.goal_horizon.max_events, cfg.policy.goal_dim)
+            g_tp1 = replay["goals"][:, 1:].reshape(-1, env_cfg.goal_horizon.max_events, cfg.policy.goal_dim)
+            a_t = replay["actions"].reshape(-1, env.act_dim)
+            r_t = replay["rewards"].reshape(-1)
+
+            c_ds = TensorDataset(
+                torch.from_numpy(o_t.astype(np.float32)),
+                torch.from_numpy(o_tp1.astype(np.float32)),
+                torch.from_numpy(tx_tp1.astype(np.float32)),
+                torch.from_numpy(g_t.astype(np.float32)),
+                torch.from_numpy(g_tp1.astype(np.float32)),
+                torch.from_numpy(a_t.astype(np.float32)),
+                torch.from_numpy(r_t.astype(np.float32)),
+            )
+            c_loader = DataLoader(c_ds, batch_size=cfg.dyna.imag_batch_size, shuffle=True, drop_last=True)
+            wm.eval()
+            policy.eval()
+            critic.train()
+            c_sum, c_cnt = 0.0, 0
+            for _ in range(cfg.critic.epochs_per_round):
+                for ob0, ob1, tx1, gl0, gl1, act0, rew0 in c_loader:
+                    ob0, ob1, tx1 = ob0.to(dev), ob1.to(dev), tx1.to(dev)
+                    gl0, gl1, act0, rew0 = gl0.to(dev), gl1.to(dev), act0.to(dev), rew0.to(dev)
+                    with torch.no_grad():
+                        z0_c = wm.encode(ob0)
+                        z1_c = wm.encode(ob1)
+                        tx1_arg = tx1 if policy.use_pairwise_geom else None
+                        a1_c, _ = policy.forward_with_state(z1_c, gl1, None, tip_x_norm=tx1_arg)
+                        q_next = critic.target_min_q(z1_c, gl1, a1_c)
+                        y_tgt = rew0 + cfg.critic.gamma * q_next
+                    q1_v, q2_v = critic(z0_c, gl0, act0)
+                    loss_c = F.smooth_l1_loss(q1_v, y_tgt) + F.smooth_l1_loss(q2_v, y_tgt)
+                    opt_critic.zero_grad()
+                    loss_c.backward()
+                    torch.nn.utils.clip_grad_norm_(critic.parameters(), cfg.dyna.grad_clip_norm)
+                    opt_critic.step()
+                    critic.update_target(cfg.critic.tau)
+                    c_sum += float(loss_c.item())
+                    c_cnt += 1
+            critic_loss_val = c_sum / max(1, c_cnt)
+
+        # 2. Optimize Controller via Differentiable Latent Imagination (+ Real-Env Critic if enabled)
         hi = cfg.dyna.imag_horizon
         si = cfg.dyna.imag_window_stride
         k_hist = cfg.policy.history_warmup_steps if cfg.policy.use_gru else 0
@@ -655,6 +788,10 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
         wm.eval()
         for p in wm.parameters():
             p.requires_grad = False
+        if critic is not None:
+            critic.eval()
+            for p in critic.parameters():
+                p.requires_grad = False
         policy.train()
         agg_im: dict[str, float] = {}
         n_im = 0
@@ -670,6 +807,15 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                     prev_act0=pa0, hist_obs_norm=h_obs, hist_goals=h_g,
                     key_rel_x_scale_m=x_scale, tip_x_norm0=tx0, hist_tip_x_norm=h_tx,
                 )
+                if critic is not None and cfg.critic.w_policy_q > 0.0:
+                    with torch.no_grad():
+                        z0_q = wm.encode(o0)
+                    tx0_arg = tx0 if policy.use_pairwise_geom else None
+                    a0_q, _ = policy.forward_with_state(z0_q, gs[:, 0], None, tip_x_norm=tx0_arg)
+                    q1_p, q2_p = critic(z0_q, gs[:, 0], a0_q)
+                    q_loss = -torch.minimum(q1_p, q2_p).mean()
+                    loss = loss + cfg.critic.w_policy_q * q_loss
+                    st["q_val"] = float(-q_loss.item())
                 opt_pol.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(policy.parameters(), cfg.dyna.grad_clip_norm)
@@ -681,10 +827,17 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
             p.requires_grad = True
         for p in wm.target_encoder.parameters():
             p.requires_grad = False
+        if critic is not None:
+            for p in critic.parameters():
+                p.requires_grad = True
+            for m in (critic.target_goal_proj, critic.target_q1, critic.target_q2):
+                for p in m.parameters():
+                    p.requires_grad = False
 
         im_m = {k: round(v / max(1, n_im), 4) for k, v in agg_im.items()}
+        q_str = f" q_loss={critic_loss_val:.3f} q={im_m.get('q_val', 0.0):.2f}" if critic is not None else ""
         print(
-            f"  round {r:02d}/{cfg.dyna.rounds} | wm={wm_loss_val:.3f} hs={hs_loss_val:.4f} "
+            f"  round {r:02d}/{cfg.dyna.rounds} | wm={wm_loss_val:.3f} hs={hs_loss_val:.4f}{q_str} "
             f"imag={im_m['total']:.3f} (hit={im_m['hit']:.3f} wrong={im_m['wrong']:.3f} "
             f"svel={im_m['svel']:.3f} col={im_m['col']:.3f})"
         )
@@ -731,23 +884,71 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
     out_dir.mkdir(parents=True, exist_ok=True)
     from dataclasses import asdict
 
-    torch.save(
-        {
-            "exp_name": cfg.exp_name,
-            "wm_state_dict": wm.state_dict(),
-            "policy_state_dict": policy.state_dict(),
-            "policy_cfg": asdict(cfg.policy),
-            "obs_mean": obs_mean,
-            "obs_std": obs_std,
-            "wm_config_path": cfg.wm_config_path,
-            "env_config_path": cfg.env_config_path,
-        },
-        out_dir / "controller.pt",
-    )
+    mpc_eval_report: dict[str, Any] = {}
+    if cfg.mpc.enabled and critic is not None:
+        wm_eval = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)
+        wm_eval.load_state_dict({k: v.detach().cpu() for k, v in wm.state_dict().items()})
+        wm_eval.eval()
+        pol_eval = GoalConditionedTokenController(cfg.policy, wm_cfg.model.d_token)
+        pol_eval.load_state_dict({k: v.detach().cpu() for k, v in policy.state_dict().items()})
+        pol_eval.eval()
+        crit_eval = TwinQLatentCritic(wm_cfg.model.d_token, cfg.policy.goal_dim, env.act_dim, cfg.critic)
+        crit_eval.load_state_dict({k: v.detach().cpu() for k, v in critic.state_dict().items()})
+        crit_eval.eval()
+
+        planner = LatentMPCPlanner(wm_eval, pol_eval, crit_eval, cfg.mpc, env_cfg.goal_horizon.key_rel_x_scale_m)
+        eval_steps_per_ep = int(round(eval_cfg.episode_duration_sec * env.control_hz))
+        mpc_state: dict[str, Any] = {"step": 0, "hidden": None, "prev_act": None}
+
+        @torch.no_grad()
+        def _mpc_act_fn(obs_np: np.ndarray, goal_np: np.ndarray) -> np.ndarray:
+            if mpc_state["step"] % eval_steps_per_ep == 0:
+                mpc_state["hidden"] = pol_eval.init_hidden(1, torch.device("cpu"))
+                mpc_state["prev_act"] = None
+            on = torch.from_numpy(((obs_np - obs_mean) / obs_std).astype(np.float32)).unsqueeze(0)
+            gt = torch.from_numpy(goal_np.astype(np.float32)).unsqueeze(0)
+            z_e = wm_eval.encode(on)
+            tx_n = (
+                torch.from_numpy((obs_np[env.obs_layout.tip_x_rel] / env_cfg.goal_horizon.key_rel_x_scale_m).astype(np.float32)).unsqueeze(0)
+                if pol_eval.use_pairwise_geom
+                else None
+            )
+            act_t, next_h = planner.plan_step(z_e, gt, mpc_state["hidden"], tx_n, mpc_state["prev_act"])
+            mpc_state["hidden"] = next_h
+            mpc_state["prev_act"] = act_t
+            mpc_state["step"] += 1
+            return act_t.squeeze(0).numpy()
+
+        mpc_eval_report = evaluate_controller(_mpc_act_fn, eval_cfg)
+        ov_m = mpc_eval_report["overall"]
+        print(
+            f"    [EVAL MPC N={cfg.mpc.n_candidates} H={cfg.mpc.horizon}] "
+            f"FrameF1={ov_m['frame_f1']:.4f} OnsetF1={ov_m['onset_f1_50ms']:.4f} "
+            f"NoteOffF1={ov_m['note_offset_f1']:.4f} Extra={ov_m['extra_onset_ratio']:.2f} "
+            f"VelMAE={ov_m['vel_mae']:.3f} VelCorr={ov_m['vel_corr']:.3f} Cross={ov_m['crossing_rate']*100:.2f}%"
+        )
+
+    save_payload: dict[str, Any] = {
+        "exp_name": cfg.exp_name,
+        "wm_state_dict": wm.state_dict(),
+        "policy_state_dict": policy.state_dict(),
+        "policy_cfg": asdict(cfg.policy),
+        "obs_mean": obs_mean,
+        "obs_std": obs_std,
+        "wm_config_path": cfg.wm_config_path,
+        "env_config_path": cfg.env_config_path,
+    }
+    if critic is not None:
+        save_payload["critic_state_dict"] = critic.state_dict()
+        save_payload["critic_cfg"] = asdict(cfg.critic)
+        save_payload["mpc_cfg"] = asdict(cfg.mpc)
+
+    torch.save(save_payload, out_dir / "controller.pt")
     report = {
         "exp_name": cfg.exp_name,
         "train_sec": train_sec,
         "final_eval": eval_history[-1]["eval"] if eval_history else {},
+        "mpc_eval": mpc_eval_report,
         "eval_history": eval_history,
     }
     with (out_dir / "eval_report.json").open("w", encoding="utf-8") as f:

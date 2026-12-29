@@ -20,6 +20,8 @@ from fastapi.staticfiles import StaticFiles
 
 from src.contracts import KeyStrokeCommand, NoteEvent
 from src.controller.config import PolicyArchConfig, load_controller_config
+from src.controller.critic import CriticConfig, TwinQLatentCritic
+from src.controller.mpc import LatentMPCPlanner, MPCConfig
 from src.controller.policy import GoalConditionedTokenController
 from src.data.primitives import PRIMITIVE_CATEGORIES, PrimitiveEpisode, load_primitives_config, sample_primitive_episode
 from src.env import Piano88Bio22Env, load_env_config
@@ -77,9 +79,12 @@ class LiveControllerRunner:
         self.exp_name: str = "unloaded"
         self.wm: torch.nn.Module | None = None
         self.policy: GoalConditionedTokenController | None = None
+        self.critic: TwinQLatentCritic | None = None
+        self.planner: LatentMPCPlanner | None = None
         self.obs_mean: np.ndarray | None = None
         self.obs_std: np.ndarray | None = None
         self.hidden: torch.Tensor | None = None
+        self.prev_act: torch.Tensor | None = None
         self.last_latency_ms: float = 0.0
         self.load_checkpoint(ckpt_path)
 
@@ -88,6 +93,7 @@ class LiveControllerRunner:
             self.hidden = self.policy.init_hidden(1, torch.device("cpu"))
         else:
             self.hidden = None
+        self.prev_act = None
 
     def load_checkpoint(self, ckpt_path: str | Path) -> bool:
         p = Path(ckpt_path)
@@ -96,7 +102,10 @@ class LiveControllerRunner:
             self.exp_name = "no_checkpoint"
             self.wm = None
             self.policy = None
+            self.critic = None
+            self.planner = None
             self.hidden = None
+            self.prev_act = None
             return False
 
         ckpt = torch.load(p, map_location="cpu", weights_only=False)
@@ -119,8 +128,20 @@ class LiveControllerRunner:
         policy.load_state_dict(ckpt["policy_state_dict"])
         policy.eval()
 
+        critic: TwinQLatentCritic | None = None
+        planner: LatentMPCPlanner | None = None
+        if "critic_state_dict" in ckpt and "critic_cfg" in ckpt:
+            crit_cfg = CriticConfig(**ckpt["critic_cfg"])
+            critic = TwinQLatentCritic(wm_cfg.model.d_token, pol_cfg.goal_dim, self.env.act_dim, crit_cfg)
+            critic.load_state_dict(ckpt["critic_state_dict"])
+            critic.eval()
+            mpc_cfg = MPCConfig(**ckpt["mpc_cfg"]) if "mpc_cfg" in ckpt else MPCConfig()
+            planner = LatentMPCPlanner(wm, policy, critic, mpc_cfg, self.env.cfg.goal_horizon.key_rel_x_scale_m)
+
         self.wm = wm
         self.policy = policy
+        self.critic = critic
+        self.planner = planner
         self.obs_mean = ckpt["obs_mean"].astype(np.float32)
         self.obs_std = ckpt["obs_std"].astype(np.float32)
         self.ckpt_path = str(p).replace("\\", "/")
@@ -143,7 +164,11 @@ class LiveControllerRunner:
             if self.policy.use_pairwise_geom
             else None
         )
-        act_t, self.hidden = self.policy.forward_with_state(z, gt, self.hidden, tip_x_norm=tx_n)
+        if self.planner is not None and self.planner.cfg.enabled:
+            act_t, self.hidden = self.planner.plan_step(z, gt, self.hidden, tx_n, self.prev_act)
+        else:
+            act_t, self.hidden = self.policy.forward_with_state(z, gt, self.hidden, tip_x_norm=tx_n)
+        self.prev_act = act_t
         raw_act = act_t.squeeze(0).numpy()
         self.last_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return raw_act

@@ -255,9 +255,23 @@ def build_piano88_mjcf(cfg: EnvConfig, keys: list[KeyDef]) -> str:
 
     wk = cfg.keyboard.white_key
     bk = cfg.keyboard.black_key
+    enable_blk = cfg.keyboard.enable_black_keys
     key_bodies: list[str] = []
     for k in keys:
         g = bk if k.is_black else wk
+        if k.is_black and not enable_blk:
+            # Keep joint slot for 88-key index compatibility, disable collision & hide visually
+            key_bodies.append(
+                f"""
+      <body name="key_{k.index}_{k.name}" pos="{k.x:.5f} {g.pivot_y} {g.pivot_z}">
+        <joint name="j_key_{k.index}" type="hinge" axis="1 0 0"
+               limited="true" range="0 {g.max_angle_rad:.4f}"
+               stiffness="{g.stiffness}" damping="{g.damping}" springref="{g.springref}" armature="{g.armature}" />
+        <geom name="g_key_{k.index}" type="box" pos="{_fmt3(g.geom_pos)}" size="0.001 0.001 0.001"
+              mass="{g.mass}" rgba="0 0 0 0" contype="0" conaffinity="0" />
+      </body>"""
+            )
+            continue
         rgba = "0.11 0.11 0.13 1" if k.is_black else "0.97 0.96 0.93 1"
         key_bodies.append(
             f"""

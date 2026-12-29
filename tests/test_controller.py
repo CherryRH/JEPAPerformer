@@ -148,3 +148,30 @@ def test_pairwise_geom_controller_forward_backward_and_empty_goal_safety() -> No
     assert h is not None and torch.isfinite(h).all()
     act.sum().backward()
     assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in policy.geom_block.parameters())
+
+
+def test_twin_q_critic_and_latent_mpc_planner() -> None:
+    from src.controller import LatentMPCPlanner, TwinQLatentCritic
+
+    env_cfg = load_env_config()
+    wm_cfg = load_world_model_config("configs/world_model/wm_token_white.yaml")
+    ctrl_cfg = load_controller_config("configs/controller/exec_v7_white_tdmpc.yaml")
+    env = Piano88Bio22Env(cfg=env_cfg)
+
+    wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)
+    policy = GoalConditionedTokenController(ctrl_cfg.policy, wm_cfg.model.d_token)
+    critic = TwinQLatentCritic(wm_cfg.model.d_token, ctrl_cfg.policy.goal_dim, env.act_dim, ctrl_cfg.critic)
+
+    z = wm.encode(torch.randn(1, env.obs_dim))
+    g = torch.zeros(1, env_cfg.goal_horizon.max_events, 7)
+    g[0, 0, 6] = 1.0
+    a = torch.zeros(1, env.act_dim)
+    q1, q2 = critic(z, g, a)
+    assert q1.shape == (1,) and q2.shape == (1,) and torch.isfinite(q1).all()
+
+    planner = LatentMPCPlanner(wm, policy, critic, ctrl_cfg.mpc, env_cfg.goal_horizon.key_rel_x_scale_m)
+    tx = torch.zeros(1, 5)
+    act_mpc, next_h = planner.plan_step(z, g, policy.init_hidden(1, torch.device("cpu")), tx, a)
+    assert act_mpc.shape == (1, 22) and torch.isfinite(act_mpc).all()
+    assert (act_mpc >= -1.0).all() and (act_mpc <= 1.0).all()
+    assert next_h is not None

@@ -2,8 +2,8 @@
 
 env_config_path: "configs/env/piano88_bio22.yaml"
 primitives_config_path: "configs/data/primitives_base.yaml"
-controller_config_path: "configs/controller/exec_v5b_geom.yaml"
-controller_checkpoint_path: "checkpoints/w53_ctrl05b_geom6d/controller.pt"
+controller_config_path: "configs/controller/exec_v7_white_tdmpc.yaml"
+controller_checkpoint_path: "checkpoints/w53_ctrl07_white_tdmpc/controller.pt"
 checkpoints_root: "checkpoints"
 web_dist_dir: "web/dist"
 

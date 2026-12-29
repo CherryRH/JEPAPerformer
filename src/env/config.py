@@ -48,6 +48,7 @@ class KeyboardConfig:
     local_key_window: int
     white_key: KeyGeomConfig
     black_key: KeyGeomConfig
+    enable_black_keys: bool = True
 
 
 @dataclass(frozen=True)
@@ -227,6 +228,7 @@ def load_env_config(path: str | Path = DEFAULT_ENV_CONFIG_PATH) -> EnvConfig:
         local_key_window=int(kb_r["local_key_window"]),
         white_key=_parse_key_geom(kb_r["white_key"]),
         black_key=_parse_key_geom(kb_r["black_key"]),
+        enable_black_keys=bool(kb_r.get("enable_black_keys", True)),
     )
 
     ev_r = raw["events"]

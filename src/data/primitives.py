@@ -49,6 +49,7 @@ class PrimitivesConfig:
     chord_max_span_semitones: int
     stagger_offset_range: tuple[float, float]
     stagger_prob: float
+    white_keys_only: bool = False
 
 
 def load_primitives_config(path: str | Path = DEFAULT_PRIMITIVES_CONFIG_PATH) -> PrimitivesConfig:
@@ -75,6 +76,7 @@ def load_primitives_config(path: str | Path = DEFAULT_PRIMITIVES_CONFIG_PATH) ->
         chord_max_span_semitones=int(p["chord_max_span_semitones"]),
         stagger_offset_range=(float(p["stagger_offset_range"][0]), float(p["stagger_offset_range"][1])),
         stagger_prob=float(p["stagger_prob"]),
+        white_keys_only=bool(ep.get("white_keys_only", False)),
     )
 
 
@@ -94,12 +96,24 @@ def sample_primitive_episode(
 
     total_dur = cfg.duration_sec if duration_sec is None else float(duration_sec)
     m_lo, m_hi = cfg.midi_range
-    anchor_midi = int(rng.integers(m_lo + 4, m_hi - 4))
+    white_only = cfg.white_keys_only or (not env.cfg.keyboard.enable_black_keys)
+    valid_midis = [
+        m for m in range(m_lo, m_hi + 1) if (not white_only) or (not env.midi_to_key[m].is_black)
+    ]
+
+    def _snap_midi(midi: int) -> int:
+        m = int(np.clip(midi, m_lo, m_hi))
+        if not white_only or not env.midi_to_key[m].is_black:
+            return m
+        # Snap to nearest valid white key
+        return min(valid_midis, key=lambda wm: abs(wm - m))
+
+    anchor_midi = _snap_midi(int(rng.integers(m_lo + 4, m_hi - 4)))
     span = cfg.local_span_semitones
     cmds: list[KeyStrokeCommand] = []
 
     def _add_cmd(midi: int, onset: float, dur: float, vel: float) -> None:
-        m = int(np.clip(midi, m_lo, m_hi))
+        m = _snap_midi(midi)
         k = env.midi_to_key[m]
         max_d = max(0.05, total_dur - cfg.tail_sec * 0.5 - onset)
         clipped_d = min(float(dur), max_d)
@@ -180,7 +194,8 @@ def sample_primitive_episode(
 
         elif mode == "chords_polyphony":
             low_m = int(np.clip(cur_center - 3, m_lo, m_hi - cfg.chord_max_span_semitones))
-            pool = list(range(low_m, min(m_hi, low_m + cfg.chord_max_span_semitones) + 1))
+            hi_m = min(m_hi, low_m + cfg.chord_max_span_semitones)
+            pool = [m for m in valid_midis if low_m <= m <= hi_m]
             rng.shuffle(pool)
             n_notes = int(rng.integers(cfg.chord_size_range[0], cfg.chord_size_range[1] + 1))
             chosen: list[int] = []

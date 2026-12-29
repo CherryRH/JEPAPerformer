@@ -378,6 +378,8 @@ class Piano88Bio22Env:
                         key_idx = int(bname.split("_")[1])
                     except ValueError:
                         key_idx = None
+                if key_idx is not None and (not self.cfg.keyboard.enable_black_keys) and self.key_is_black[key_idx]:
+                    continue
                 bodies.append({"id": bid, "name": bname, "key_index": key_idx, "geoms": geoms})
 
         return {
