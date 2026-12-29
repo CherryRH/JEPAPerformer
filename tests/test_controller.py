@@ -111,3 +111,18 @@ def test_gru_controller_with_independent_finger_heads_and_history_warmup() -> No
     loss.backward()
     assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in policy.body_gru.parameters())
     assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in policy.finger4_heads.parameters())
+
+
+def test_build_hindsight_commands_from_note_events() -> None:
+    from src.contracts import NoteEvent
+    from src.controller.train import build_hindsight_commands
+
+    evs = [
+        NoteEvent("note_on", 60, "C4", 39, 0.75, 4.2, 0.50),
+        NoteEvent("note_off", 60, "C4", 39, 0.0, 0.0, 1.30),
+        NoteEvent("note_on", 64, "E4", 43, 0.30, 1.8, 1.50),
+    ]
+    cmds = build_hindsight_commands(evs, end_time_sec=2.00, min_dur_sec=0.03)
+    assert len(cmds) == 2
+    assert cmds[0].key_index == 39 and abs(cmds[0].duration_sec - 0.80) < 1e-5 and abs(cmds[0].target_velocity - 0.75) < 1e-5
+    assert cmds[1].key_index == 43 and abs(cmds[1].duration_sec - 0.50) < 1e-5 and abs(cmds[1].target_velocity - 0.30) < 1e-5

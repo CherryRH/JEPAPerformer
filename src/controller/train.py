@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
 from eval.primitive_eval import evaluate_controller, load_primitive_eval_config
-from src.contracts import KeyStrokeCommand
+from src.contracts import KeyStrokeCommand, NoteEvent
 from src.controller.config import ControllerConfig, ImagLossConfig, load_controller_config
 from src.controller.policy import GoalConditionedTokenController
 from src.data.primitives import load_primitives_config, sample_primitive_episode
@@ -24,6 +24,59 @@ from src.world_model.config import load_world_model_config
 from src.world_model.losses import compute_wm_loss
 from src.world_model.models import build_world_model
 from src.world_model.train import select_device
+
+
+def build_hindsight_commands(
+    events: list[NoteEvent],
+    end_time_sec: float,
+    min_dur_sec: float = 0.03,
+) -> list[KeyStrokeCommand]:
+    """Reconstruct exact physical KeyStrokeCommands from real MuJoCo NoteEvents for Hindsight anchoring."""
+    active: dict[int, NoteEvent] = {}
+    cmds: list[KeyStrokeCommand] = []
+    for ev in events:
+        if ev.type == "note_on":
+            if ev.key_index in active:
+                prev = active.pop(ev.key_index)
+                dur = ev.time - prev.time
+                if dur >= min_dur_sec:
+                    cmds.append(
+                        KeyStrokeCommand(
+                            key_index=prev.key_index,
+                            midi=prev.midi,
+                            onset_sec=prev.time,
+                            duration_sec=dur,
+                            target_velocity=prev.velocity,
+                        )
+                    )
+            active[ev.key_index] = ev
+        elif ev.type == "note_off" and ev.key_index in active:
+            prev = active.pop(ev.key_index)
+            dur = ev.time - prev.time
+            if dur >= min_dur_sec:
+                cmds.append(
+                    KeyStrokeCommand(
+                        key_index=prev.key_index,
+                        midi=prev.midi,
+                        onset_sec=prev.time,
+                        duration_sec=dur,
+                        target_velocity=prev.velocity,
+                    )
+                )
+    for prev in active.values():
+        dur = end_time_sec - prev.time
+        if dur >= min_dur_sec:
+            cmds.append(
+                KeyStrokeCommand(
+                    key_index=prev.key_index,
+                    midi=prev.midi,
+                    onset_sec=prev.time,
+                    duration_sec=dur,
+                    target_velocity=prev.velocity,
+                )
+            )
+    cmds.sort(key=lambda c: (c.onset_sec, c.key_index))
+    return cmds
 
 
 def _compute_local_targets(
@@ -108,7 +161,7 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
     max_ev = env_cfg.goal_horizon.max_events
     lead_sec = ctrl_cfg.dyna.onset_lead_steps * env.control_dt
 
-    obs_list, act_list, goal_list = [], [], []
+    obs_list, act_list, goal_list, hs_goal_list = [], [], [], []
     tip_list, force_list, svel_list = [], [], []
     td_list, lead_list, tsvel_list, tdx_list = [], [], [], []
 
@@ -121,6 +174,7 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
         ep_obs = np.zeros((n_steps + 1, env.obs_dim), dtype=np.float32)
         ep_act = np.zeros((n_steps, env.act_dim), dtype=np.float32)
         ep_goal = np.zeros((n_steps, max_ev, ctrl_cfg.policy.goal_dim), dtype=np.float32)
+        ep_hs_goal = np.zeros((n_steps, max_ev, ctrl_cfg.policy.goal_dim), dtype=np.float32)
         ep_tips = np.zeros((n_steps + 1, 5, 3), dtype=np.float32)
         ep_forces = np.zeros((n_steps + 1, 5), dtype=np.float32)
         ep_svel = np.zeros((n_steps + 1, win), dtype=np.float32)
@@ -128,6 +182,9 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
         ep_lead = np.zeros((n_steps, win), dtype=np.float32)
         ep_tsvel = np.zeros((n_steps, win), dtype=np.float32)
         ep_tdx = np.zeros(n_steps, dtype=np.float32)
+        ep_times = np.zeros(n_steps, dtype=np.float32)
+        ep_wx = np.zeros(n_steps, dtype=np.float32)
+        ep_events: list[NoteEvent] = []
 
         ep_obs[0] = obs
         ep_tips[0] = env.get_tip_positions() - np.array([env.get_wrist_qpos()[0], 0.0, 0.0], dtype=np.float32)
@@ -137,6 +194,8 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
             for t in range(n_steps):
                 t_sec = float(env.data.time)
                 wx = float(env.get_wrist_qpos()[0])
+                ep_times[t] = t_sec
+                ep_wx[t] = wx
                 goal = env.encode_goal_horizon(ep.commands, current_time=t_sec, wrist_x=wx)
                 ep_goal[t] = goal
 
@@ -156,6 +215,7 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
                 ep_tips[t + 1] = res.tip_positions - np.array([wx_next, 0.0, 0.0], dtype=np.float32)
                 ep_forces[t + 1] = res.finger_forces
                 if res.note_events:
+                    ep_events.extend(res.note_events)
                     c_idx = int(np.argmin(np.abs(env.key_x - wx_next)))
                     for ev in res.note_events:
                         if ev.type == "note_on":
@@ -169,9 +229,18 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
                 ep_tsvel[t] = tsv
                 ep_tdx[t] = tdx
 
+        hs_cmds = build_hindsight_commands(
+            ep_events,
+            end_time_sec=float(env.data.time),
+            min_dur_sec=ctrl_cfg.dyna.hindsight_min_note_dur_sec,
+        )
+        for t in range(n_steps):
+            ep_hs_goal[t] = env.encode_goal_horizon(hs_cmds, current_time=float(ep_times[t]), wrist_x=float(ep_wx[t]))
+
         obs_list.append(ep_obs)
         act_list.append(ep_act)
         goal_list.append(ep_goal)
+        hs_goal_list.append(ep_hs_goal)
         tip_list.append(ep_tips)
         force_list.append(ep_forces)
         svel_list.append(ep_svel)
@@ -184,6 +253,7 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
         "obs": np.stack(obs_list, axis=0),
         "actions": np.stack(act_list, axis=0),
         "goals": np.stack(goal_list, axis=0),
+        "hs_goals": np.stack(hs_goal_list, axis=0),
         "tip_pos_rel": np.stack(tip_list, axis=0),
         "forces": np.stack(force_list, axis=0),
         "local_strike_vel": np.stack(svel_list, axis=0),
@@ -342,6 +412,7 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
 
     policy = GoalConditionedTokenController(cfg.policy, wm_cfg.model.d_token).to(dev)
     opt_wm = torch.optim.AdamW(wm.parameters(), lr=cfg.dyna.wm_lr, weight_decay=wm_cfg.train.weight_decay)
+    opt_hs = torch.optim.AdamW(policy.parameters(), lr=cfg.dyna.hindsight_lr, weight_decay=cfg.dyna.imag_weight_decay)
     opt_pol = torch.optim.AdamW(policy.parameters(), lr=cfg.dyna.imag_lr, weight_decay=cfg.dyna.imag_weight_decay)
 
     print(
@@ -464,6 +535,46 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                 wm.update_target_encoder(cfg.dyna.ema_tau)
                 wm_loss_val = float(loss.item())
 
+        # 1b. Pre-Imagination Lightweight Hindsight Physics Anchoring (exact real NoteEvent -> real_act)
+        hs_loss_val = 0.0
+        if cfg.dyna.hindsight_epochs_per_round > 0:
+            h_hs = cfg.dyna.hindsight_horizon
+            s_hs = max(2, h_hs // 2)
+            ho, hg, ha = [], [], []
+            for e in range(n_ep):
+                for t0 in range(0, t_plus_1 - 1 - h_hs, s_hs):
+                    ho.append((replay["obs"][e, t0 : t0 + h_hs] - obs_mean) / obs_std)
+                    hg.append(replay["hs_goals"][e, t0 : t0 + h_hs])
+                    ha.append(replay["actions"][e, t0 : t0 + h_hs])
+            hs_ds = TensorDataset(
+                torch.from_numpy(np.stack(ho, axis=0).astype(np.float32)),
+                torch.from_numpy(np.stack(hg, axis=0).astype(np.float32)),
+                torch.from_numpy(np.stack(ha, axis=0).astype(np.float32)),
+            )
+            hs_loader = DataLoader(hs_ds, batch_size=cfg.dyna.imag_batch_size, shuffle=True, drop_last=True)
+            wm.eval()
+            policy.train()
+            hs_sum, hs_cnt = 0.0, 0
+            for _ in range(cfg.dyna.hindsight_epochs_per_round):
+                for ob_seq, g_seq, a_seq in hs_loader:
+                    ob_seq, g_seq, a_seq = ob_seq.to(dev), g_seq.to(dev), a_seq.to(dev)
+                    with torch.no_grad():
+                        z_seq = wm.encode(ob_seq)
+                    hidden = policy.init_hidden(ob_seq.shape[0], dev, ob_seq.dtype)
+                    preds = []
+                    for step_i in range(h_hs):
+                        a_hat, hidden = policy.forward_with_state(z_seq[:, step_i], g_seq[:, step_i], hidden)
+                        preds.append(a_hat)
+                    pred_seq = torch.stack(preds, dim=1)
+                    loss_hs = F.smooth_l1_loss(pred_seq, a_seq)
+                    opt_hs.zero_grad()
+                    loss_hs.backward()
+                    torch.nn.utils.clip_grad_norm_(policy.parameters(), cfg.dyna.grad_clip_norm)
+                    opt_hs.step()
+                    hs_sum += float(loss_hs.item())
+                    hs_cnt += 1
+            hs_loss_val = hs_sum / max(1, hs_cnt)
+
         # 2. Optimize Controller via Differentiable Latent Imagination (WM frozen)
         hi = cfg.dyna.imag_horizon
         si = cfg.dyna.imag_window_stride
@@ -530,7 +641,7 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
 
         im_m = {k: round(v / max(1, n_im), 4) for k, v in agg_im.items()}
         print(
-            f"  round {r:02d}/{cfg.dyna.rounds} | wm={wm_loss_val:.3f} "
+            f"  round {r:02d}/{cfg.dyna.rounds} | wm={wm_loss_val:.3f} hs={hs_loss_val:.4f} "
             f"imag={im_m['total']:.3f} (hit={im_m['hit']:.3f} wrong={im_m['wrong']:.3f} "
             f"svel={im_m['svel']:.3f} col={im_m['col']:.3f})"
         )

@@ -47,6 +47,10 @@ class DynaConfig:
     ema_tau: float
     onset_lead_steps: int
     eval_every_rounds: int
+    hindsight_epochs_per_round: int = 0
+    hindsight_lr: float = 0.0005
+    hindsight_horizon: int = 8
+    hindsight_min_note_dur_sec: float = 0.03
 
 
 @dataclass(frozen=True)
@@ -132,6 +136,10 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
             ema_tau=float(d["ema_tau"]),
             onset_lead_steps=int(d["onset_lead_steps"]),
             eval_every_rounds=int(d["eval_every_rounds"]),
+            hindsight_epochs_per_round=int(d.get("hindsight_epochs_per_round", 0)),
+            hindsight_lr=float(d.get("hindsight_lr", 0.0005)),
+            hindsight_horizon=int(d.get("hindsight_horizon", 8)),
+            hindsight_min_note_dur_sec=float(d.get("hindsight_min_note_dur_sec", 0.03)),
         ),
         imag_loss=ImagLossConfig(
             target_press_depth=float(il["target_press_depth"]),
