@@ -12,7 +12,7 @@ web/node_modules/
 web/dist/
 
 # Datasets & Model Checkpoints
-data/
+/data/
 checkpoints/*.pt
 checkpoints/**/*.pt
 
