@@ -14,9 +14,10 @@ JEPAPerformer/
 ├── src/
 │   ├── contracts/            # Tier 1 / Tier 2 解耦契约（MotorCommand / GoalHorizon）
 │   ├── env/                  # 88 键 MuJoCo 钢琴 + bio22 22-DoF 灵巧手仿真
-│   ├── data/                 # 无乐谱物理探索交互采样器
-│   └── world_model/          # Stage A 具身 JEPA 世界模型（MLP / 实体解耦 Token）
-├── eval/                     # 只读泛化评测套件（受保护，禁止刷分修改）
+│   ├── data/                 # 无乐谱物理探索采样器 & 键盘动作原语生成器
+│   ├── world_model/          # Stage A 具身 JEPA 世界模型（MLP / 实体解耦 Token）
+│   └── controller/           # Stage B Goal-Conditioned 分指控制器与 Dyna 潜空间想象
+├── eval/                     # 只读泛化评测套件（world_model_eval / primitive_eval）
 ├── tests/                    # 契约、物理回归与世界模型单元测试
 ├── web/                      # Three.js 3D 可视化前端
 └── docs/weekly/              # 活跃周报与 archive/ 历史周报归档

@@ -1,0 +1,75 @@
+"""Unit tests for keyboard motor primitives, GoalConditionedTokenController, imagination loss, and eval."""
+
+from __future__ import annotations
+
+import numpy as np
+import torch
+
+from eval.primitive_eval import PrimitiveEvalConfig, evaluate_controller
+from src.controller import GoalConditionedTokenController, load_controller_config
+from src.controller.train import compute_imagination_loss
+from src.data.primitives import PRIMITIVE_CATEGORIES, load_primitives_config, sample_primitive_episode
+from src.env import Piano88Bio22Env, load_env_config
+from src.world_model import build_world_model, load_world_model_config
+
+
+def test_all_keyboard_primitive_categories_generate_valid_commands() -> None:
+    env = Piano88Bio22Env()
+    prim_cfg = load_primitives_config()
+    rng = np.random.default_rng(42)
+
+    for cat in PRIMITIVE_CATEGORIES:
+        ep = sample_primitive_episode(env, prim_cfg, rng, category=cat, duration_sec=3.0)
+        assert ep.category == cat
+        assert len(ep.commands) >= 3
+        for cmd in ep.commands:
+            assert 0 <= cmd.key_index < 88
+            assert prim_cfg.velocity_min <= cmd.target_velocity <= prim_cfg.velocity_max
+            assert cmd.duration_sec > 0.0
+
+
+def test_goal_conditioned_controller_imagination_gradients_and_eval_smoke() -> None:
+    env_cfg = load_env_config()
+    wm_cfg = load_world_model_config("configs/world_model/wm_token_v4.yaml")
+    ctrl_cfg = load_controller_config("configs/controller/exec_base.yaml")
+    env = Piano88Bio22Env(cfg=env_cfg)
+
+    wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)
+    policy = GoalConditionedTokenController(ctrl_cfg.policy, wm_cfg.model.d_token)
+
+    bsz, horizon = 4, 4
+    o0 = torch.randn(bsz, env.obs_dim)
+    gs = torch.zeros(bsz, horizon, env_cfg.goal_horizon.max_events, 7)
+    gs[:, :, 0, 3] = 0.7
+    gs[:, :, 0, 6] = 1.0  # valid mask
+    td = torch.zeros(bsz, horizon, 15)
+    td[:, :, 7] = 1.0
+    ld = torch.zeros(bsz, horizon, 15)
+    tsv = torch.zeros(bsz, horizon, 15)
+    tsv[:, 1, 7] = 0.7
+    tdx = torch.zeros(bsz, horizon)
+
+    for p in wm.parameters():
+        p.requires_grad = False
+    loss, stats = compute_imagination_loss(wm, policy, o0, gs, td, ld, tsv, tdx, ctrl_cfg.imag_loss)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in policy.parameters())
+    assert "hit" in stats and "svel" in stats and "col" in stats
+
+    # Smoke test read-only primitive eval suite (1 short episode per 2 categories)
+    mini_eval = PrimitiveEvalConfig(
+        env_config_path=ctrl_cfg.env_config_path,
+        primitives_config_path=ctrl_cfg.primitives_config_path,
+        categories=("velocity_gradients", "chords_polyphony"),
+        episodes_per_category=1,
+        base_seed=100,
+        episode_duration_sec=1.2,
+        wrist_jitter_mm=5.0,
+        onset_tol_sec=0.050,
+        offset_tol_sec=0.080,
+        overlap_threshold_mm=12.0,
+    )
+    rep = evaluate_controller(lambda _o, _g: np.zeros(22, dtype=np.float32), mini_eval)
+    assert "overall" in rep and "velocity_gradients" in rep["by_category"]
+    assert 0.0 <= rep["overall"]["frame_f1"] <= 1.0

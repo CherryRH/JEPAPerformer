@@ -1,0 +1,141 @@
+"""Configuration schema and YAML loader for the Stage B Embodied Controller."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+
+@dataclass(frozen=True)
+class PolicyArchConfig:
+    goal_dim: int
+    d_model: int
+    n_heads: int
+    n_layers: int
+    ffn_mult: int
+    dropout: float
+
+
+@dataclass(frozen=True)
+class DynaConfig:
+    seed: int
+    rounds: int
+    episodes_per_round: int
+    episode_duration_sec: float
+    workers: int
+    replay_max_episodes: int
+    noise_std_start: float
+    noise_std_end: float
+    wm_epochs_per_round: int
+    wm_batch_size: int
+    wm_lr: float
+    wm_rollout_horizon: int
+    wm_window_stride: int
+    imag_epochs_per_round: int
+    imag_batch_size: int
+    imag_lr: float
+    imag_weight_decay: float
+    imag_horizon: int
+    imag_window_stride: int
+    grad_clip_norm: float
+    ema_tau: float
+    onset_lead_steps: int
+    eval_every_rounds: int
+
+
+@dataclass(frozen=True)
+class ImagLossConfig:
+    target_press_depth: float
+    w_hit: float
+    w_wrong: float
+    w_strike_vel: float
+    w_wrist_align: float
+    w_collision: float
+    min_tip_sep_m: float
+    w_smooth: float
+    w_abd_reg: float
+    w_effort: float
+    horizon_decay: float
+
+
+@dataclass(frozen=True)
+class ControllerConfig:
+    exp_name: str
+    env_config_path: str
+    wm_config_path: str
+    wm_checkpoint_path: str
+    primitives_config_path: str
+    eval_config_path: str
+    stage_a_train_path: str
+    checkpoint_dir: str
+    policy: PolicyArchConfig
+    dyna: DynaConfig
+    imag_loss: ImagLossConfig
+    source_path: str = ""
+
+
+def load_controller_config(path: str | Path) -> ControllerConfig:
+    with Path(path).open("r", encoding="utf-8") as f:
+        raw = yaml.safe_load(f)
+    p = raw["policy"]
+    d = raw["dyna"]
+    il = raw["imag_loss"]
+    return ControllerConfig(
+        exp_name=str(raw["exp_name"]),
+        env_config_path=str(raw["env_config_path"]),
+        wm_config_path=str(raw["wm_config_path"]),
+        wm_checkpoint_path=str(raw["wm_checkpoint_path"]),
+        primitives_config_path=str(raw["primitives_config_path"]),
+        eval_config_path=str(raw["eval_config_path"]),
+        stage_a_train_path=str(raw["stage_a_train_path"]),
+        checkpoint_dir=str(raw["checkpoint_dir"]),
+        policy=PolicyArchConfig(
+            goal_dim=int(p["goal_dim"]),
+            d_model=int(p["d_model"]),
+            n_heads=int(p["n_heads"]),
+            n_layers=int(p["n_layers"]),
+            ffn_mult=int(p["ffn_mult"]),
+            dropout=float(p["dropout"]),
+        ),
+        dyna=DynaConfig(
+            seed=int(d["seed"]),
+            rounds=int(d["rounds"]),
+            episodes_per_round=int(d["episodes_per_round"]),
+            episode_duration_sec=float(d["episode_duration_sec"]),
+            workers=int(d["workers"]),
+            replay_max_episodes=int(d["replay_max_episodes"]),
+            noise_std_start=float(d["noise_std_start"]),
+            noise_std_end=float(d["noise_std_end"]),
+            wm_epochs_per_round=int(d["wm_epochs_per_round"]),
+            wm_batch_size=int(d["wm_batch_size"]),
+            wm_lr=float(d["wm_lr"]),
+            wm_rollout_horizon=int(d["wm_rollout_horizon"]),
+            wm_window_stride=int(d["wm_window_stride"]),
+            imag_epochs_per_round=int(d["imag_epochs_per_round"]),
+            imag_batch_size=int(d["imag_batch_size"]),
+            imag_lr=float(d["imag_lr"]),
+            imag_weight_decay=float(d["imag_weight_decay"]),
+            imag_horizon=int(d["imag_horizon"]),
+            imag_window_stride=int(d["imag_window_stride"]),
+            grad_clip_norm=float(d["grad_clip_norm"]),
+            ema_tau=float(d["ema_tau"]),
+            onset_lead_steps=int(d["onset_lead_steps"]),
+            eval_every_rounds=int(d["eval_every_rounds"]),
+        ),
+        imag_loss=ImagLossConfig(
+            target_press_depth=float(il["target_press_depth"]),
+            w_hit=float(il["w_hit"]),
+            w_wrong=float(il["w_wrong"]),
+            w_strike_vel=float(il["w_strike_vel"]),
+            w_wrist_align=float(il["w_wrist_align"]),
+            w_collision=float(il["w_collision"]),
+            min_tip_sep_m=float(il["min_tip_sep_m"]),
+            w_smooth=float(il["w_smooth"]),
+            w_abd_reg=float(il["w_abd_reg"]),
+            w_effort=float(il["w_effort"]),
+            horizon_decay=float(il["horizon_decay"]),
+        ),
+        source_path=str(path),
+    )

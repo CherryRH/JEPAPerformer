@@ -1,0 +1,553 @@
+"""Stage B Dyna Differentiable Latent Imagination trainer for GoalConditionedTokenController."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, TensorDataset
+
+from eval.primitive_eval import evaluate_controller, load_primitive_eval_config
+from src.contracts import KeyStrokeCommand
+from src.controller.config import ControllerConfig, ImagLossConfig, load_controller_config
+from src.controller.policy import GoalConditionedTokenController
+from src.data.primitives import load_primitives_config, sample_primitive_episode
+from src.env import Piano88Bio22Env, load_env_config
+from src.world_model.config import load_world_model_config
+from src.world_model.losses import compute_wm_loss
+from src.world_model.models import build_world_model
+from src.world_model.train import select_device
+
+
+def _compute_local_targets(
+    commands: list[KeyStrokeCommand],
+    t_sec: float,
+    wrist_x: float,
+    env: Piano88Bio22Env,
+    onset_lead_sec: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Compute local 15-key supervision targets aligned to the current wrist center."""
+    win = env.cfg.keyboard.local_key_window
+    half = win // 2
+    center_idx = int(np.argmin(np.abs(env.key_x - wrist_x)))
+
+    target_depths = np.zeros(win, dtype=np.float32)
+    onset_lead = np.zeros(win, dtype=np.float32)
+    target_svel = np.zeros(win, dtype=np.float32)
+
+    active_x_rels: list[float] = []
+    upcoming_x_rels: list[float] = []
+    x_scale = env.cfg.goal_horizon.key_rel_x_scale_m
+    dt_step = env.control_dt
+
+    for cmd in commands:
+        end_sec = cmd.onset_sec + cmd.duration_sec
+        slot = cmd.key_index - (center_idx - half)
+        kx_rel = float((env.key_x[cmd.key_index] - wrist_x) / x_scale)
+
+        if cmd.onset_sec <= t_sec <= end_sec:
+            active_x_rels.append(kx_rel)
+            if 0 <= slot < win:
+                target_depths[slot] = 1.0
+                if t_sec <= cmd.onset_sec + 1.5 * dt_step:
+                    target_svel[slot] = max(target_svel[slot], float(cmd.target_velocity))
+        elif cmd.onset_sec - onset_lead_sec <= t_sec < cmd.onset_sec:
+            upcoming_x_rels.append(kx_rel)
+            if 0 <= slot < win:
+                onset_lead[slot] = 1.0
+        elif cmd.onset_sec < t_sec + env.cfg.goal_horizon.lookahead_sec and cmd.onset_sec > t_sec:
+            upcoming_x_rels.append(kx_rel)
+
+    if active_x_rels:
+        target_dx = float(np.mean(active_x_rels))
+    elif upcoming_x_rels:
+        target_dx = float(np.mean(upcoming_x_rels[:2]))
+    else:
+        target_dx = 0.0
+
+    return target_depths, onset_lead, target_svel, target_dx
+
+
+def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
+    (
+        env_cfg_path,
+        wm_cfg_path,
+        ctrl_cfg_path,
+        wm_state,
+        policy_state,
+        obs_mean,
+        obs_std,
+        seeds,
+        noise_std,
+    ) = args
+    torch.set_num_threads(1)
+    env_cfg = load_env_config(env_cfg_path)
+    wm_cfg = load_world_model_config(wm_cfg_path)
+    ctrl_cfg = load_controller_config(ctrl_cfg_path)
+    prim_cfg = load_primitives_config(ctrl_cfg.primitives_config_path)
+
+    env = Piano88Bio22Env(cfg=env_cfg)
+    wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)
+    wm.load_state_dict(wm_state)
+    wm.eval()
+
+    policy = GoalConditionedTokenController(ctrl_cfg.policy, wm_cfg.model.d_token)
+    policy.load_state_dict(policy_state)
+    policy.eval()
+
+    n_steps = int(round(ctrl_cfg.dyna.episode_duration_sec * env.control_hz))
+    win = env_cfg.keyboard.local_key_window
+    half = win // 2
+    max_ev = env_cfg.goal_horizon.max_events
+    lead_sec = ctrl_cfg.dyna.onset_lead_steps * env.control_dt
+
+    obs_list, act_list, goal_list = [], [], []
+    tip_list, force_list, svel_list = [], [], []
+    td_list, lead_list, tsvel_list, tdx_list = [], [], [], []
+
+    for ep_seed in seeds:
+        rng = np.random.default_rng(ep_seed)
+        ep = sample_primitive_episode(env, prim_cfg, rng, duration_sec=ctrl_cfg.dyna.episode_duration_sec)
+        jitter = float(rng.uniform(-0.015, 0.015))
+        obs = env.reset(seed=ep_seed, initial_wrist_x=ep.initial_wrist_x + jitter)
+
+        ep_obs = np.zeros((n_steps + 1, env.obs_dim), dtype=np.float32)
+        ep_act = np.zeros((n_steps, env.act_dim), dtype=np.float32)
+        ep_goal = np.zeros((n_steps, max_ev, ctrl_cfg.policy.goal_dim), dtype=np.float32)
+        ep_tips = np.zeros((n_steps + 1, 5, 3), dtype=np.float32)
+        ep_forces = np.zeros((n_steps + 1, 5), dtype=np.float32)
+        ep_svel = np.zeros((n_steps + 1, win), dtype=np.float32)
+        ep_td = np.zeros((n_steps, win), dtype=np.float32)
+        ep_lead = np.zeros((n_steps, win), dtype=np.float32)
+        ep_tsvel = np.zeros((n_steps, win), dtype=np.float32)
+        ep_tdx = np.zeros(n_steps, dtype=np.float32)
+
+        ep_obs[0] = obs
+        ep_tips[0] = env.get_tip_positions() - np.array([env.get_wrist_qpos()[0], 0.0, 0.0], dtype=np.float32)
+
+        with torch.no_grad():
+            for t in range(n_steps):
+                t_sec = float(env.data.time)
+                wx = float(env.get_wrist_qpos()[0])
+                goal = env.encode_goal_horizon(ep.commands, current_time=t_sec, wrist_x=wx)
+                ep_goal[t] = goal
+
+                o_norm = torch.from_numpy(((obs - obs_mean) / obs_std).astype(np.float32)).unsqueeze(0)
+                g_t = torch.from_numpy(goal).unsqueeze(0)
+                z = wm.encode(o_norm)
+                raw_act = policy(z, g_t).squeeze(0).numpy()
+                if noise_std > 0.0:
+                    raw_act = np.clip(raw_act + rng.normal(0.0, noise_std, size=raw_act.shape).astype(np.float32), -1.0, 1.0)
+                ep_act[t] = raw_act
+
+                res = env.step_normalized(raw_act)
+                obs = res.obs
+                ep_obs[t + 1] = obs
+                wx_next = float(res.wrist_qpos[0])
+                ep_tips[t + 1] = res.tip_positions - np.array([wx_next, 0.0, 0.0], dtype=np.float32)
+                ep_forces[t + 1] = res.finger_forces
+                if res.note_events:
+                    c_idx = int(np.argmin(np.abs(env.key_x - wx_next)))
+                    for ev in res.note_events:
+                        if ev.type == "note_on":
+                            slot = ev.key_index - (c_idx - half)
+                            if 0 <= slot < win:
+                                ep_svel[t + 1, slot] = max(ep_svel[t + 1, slot], float(ev.velocity))
+
+                td, ld, tsv, tdx = _compute_local_targets(ep.commands, res.time, wx_next, env, lead_sec)
+                ep_td[t] = td
+                ep_lead[t] = ld
+                ep_tsvel[t] = tsv
+                ep_tdx[t] = tdx
+
+        obs_list.append(ep_obs)
+        act_list.append(ep_act)
+        goal_list.append(ep_goal)
+        tip_list.append(ep_tips)
+        force_list.append(ep_forces)
+        svel_list.append(ep_svel)
+        td_list.append(ep_td)
+        lead_list.append(ep_lead)
+        tsvel_list.append(ep_tsvel)
+        tdx_list.append(ep_tdx)
+
+    return {
+        "obs": np.stack(obs_list, axis=0),
+        "actions": np.stack(act_list, axis=0),
+        "goals": np.stack(goal_list, axis=0),
+        "tip_pos_rel": np.stack(tip_list, axis=0),
+        "forces": np.stack(force_list, axis=0),
+        "local_strike_vel": np.stack(svel_list, axis=0),
+        "target_depths": np.stack(td_list, axis=0),
+        "onset_lead": np.stack(lead_list, axis=0),
+        "target_strike_vel": np.stack(tsvel_list, axis=0),
+        "target_dx": np.stack(tdx_list, axis=0),
+    }
+
+
+def compute_imagination_loss(
+    wm: torch.nn.Module,
+    policy: GoalConditionedTokenController,
+    obs0_norm: torch.Tensor,
+    goal_seq: torch.Tensor,
+    target_depths: torch.Tensor,
+    onset_lead: torch.Tensor,
+    target_svel: torch.Tensor,
+    target_dx: torch.Tensor,
+    loss_cfg: ImagLossConfig,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Differentiable H-step latent imagination loss optimizing GoalConditionedTokenController."""
+    bsz, horizon, _, _ = goal_seq.shape
+    device = obs0_norm.device
+
+    with torch.no_grad():
+        z = wm.encode(obs0_norm)
+
+    steps = torch.arange(horizon, device=device, dtype=torch.float32)
+    h_w = (loss_cfg.horizon_decay ** steps)
+    h_w = h_w / h_w.mean()
+
+    l_hit_acc = torch.tensor(0.0, device=device)
+    l_wrong_acc = torch.tensor(0.0, device=device)
+    l_svel_acc = torch.tensor(0.0, device=device)
+    l_wrist_acc = torch.tensor(0.0, device=device)
+    l_col_acc = torch.tensor(0.0, device=device)
+    l_smooth_acc = torch.tensor(0.0, device=device)
+    l_abd_acc = torch.tensor(0.0, device=device)
+    l_effort_acc = torch.tensor(0.0, device=device)
+
+    prev_act: torch.Tensor | None = None
+    abd_indices = (5, 7, 10, 13, 16, 19)
+
+    for h in range(horizon):
+        act = policy(z, goal_seq[:, h])
+        z = wm.predict_step(z, act)
+        probes = wm.predict_probes(z)
+        w = h_w[h]
+
+        pred_d = probes["local_depths"]
+        td = target_depths[:, h]
+        lead = onset_lead[:, h]
+
+        hit_mask = td > 0.5
+        if torch.any(hit_mask):
+            l_hit = F.relu(loss_cfg.target_press_depth - pred_d[hit_mask]).pow(2).mean()
+        else:
+            l_hit = torch.tensor(0.0, device=device)
+
+        wrong_mask = (~hit_mask) & (lead < 0.5)
+        if torch.any(wrong_mask):
+            l_wrong = pred_d[wrong_mask].pow(2).mean()
+        else:
+            l_wrong = torch.tensor(0.0, device=device)
+
+        sv_mask = target_svel[:, h] > 0.05
+        if torch.any(sv_mask):
+            l_svel = F.smooth_l1_loss(probes["local_strike_vel"][sv_mask], target_svel[:, h][sv_mask], beta=0.05)
+        else:
+            l_svel = torch.tensor(0.0, device=device)
+
+        # Wrist alignment: encourage wrist_dx (act[:, 0]) in direction of target_dx
+        desired_wx = torch.clamp(target_dx[:, h] * 2.5, -1.0, 1.0)
+        l_wrist = F.smooth_l1_loss(act[:, 0], desired_wx)
+
+        # Anti-collision hinge on adjacent fingertip X-separation
+        tip_x = probes["tip_pos_rel"][:, :, 0]  # (B, 5)
+        sep = tip_x[:, 1:] - tip_x[:, :-1]      # (B, 4)
+        l_col = F.relu(loss_cfg.min_tip_sep_m - sep).pow(2).mean() * 1000.0
+
+        l_abd = act[:, abd_indices].pow(2).mean()
+        l_effort = act.pow(2).mean()
+        l_smooth = (act - prev_act).pow(2).mean() if prev_act is not None else torch.tensor(0.0, device=device)
+        prev_act = act
+
+        l_hit_acc = l_hit_acc + w * l_hit
+        l_wrong_acc = l_wrong_acc + w * l_wrong
+        l_svel_acc = l_svel_acc + w * l_svel
+        l_wrist_acc = l_wrist_acc + w * l_wrist
+        l_col_acc = l_col_acc + w * l_col
+        l_smooth_acc = l_smooth_acc + w * l_smooth
+        l_abd_acc = l_abd_acc + w * l_abd
+        l_effort_acc = l_effort_acc + w * l_effort
+
+    inv_h = 1.0 / float(horizon)
+    l_hit_m = l_hit_acc * inv_h
+    l_wrong_m = l_wrong_acc * inv_h
+    l_svel_m = l_svel_acc * inv_h
+    l_wrist_m = l_wrist_acc * inv_h
+    l_col_m = l_col_acc * inv_h
+    l_smooth_m = l_smooth_acc * inv_h
+    l_abd_m = l_abd_acc * inv_h
+    l_effort_m = l_effort_acc * inv_h
+
+    total = (
+        loss_cfg.w_hit * l_hit_m
+        + loss_cfg.w_wrong * l_wrong_m
+        + loss_cfg.w_strike_vel * l_svel_m
+        + loss_cfg.w_wrist_align * l_wrist_m
+        + loss_cfg.w_collision * l_col_m
+        + loss_cfg.w_smooth * l_smooth_m
+        + loss_cfg.w_abd_reg * l_abd_m
+        + loss_cfg.w_effort * l_effort_m
+    )
+
+    stats = {
+        "total": float(total.item()),
+        "hit": float(l_hit_m.item()),
+        "wrong": float(l_wrong_m.item()),
+        "svel": float(l_svel_m.item()),
+        "wrist": float(l_wrist_m.item()),
+        "col": float(l_col_m.item()),
+        "smooth": float(l_smooth_m.item()),
+    }
+    return total, stats
+
+
+def train_controller(cfg: ControllerConfig, device: torch.device | None = None) -> dict[str, Any]:
+    torch.manual_seed(cfg.dyna.seed)
+    np.random.seed(cfg.dyna.seed)
+    dev = select_device() if device is None else device
+
+    env_cfg = load_env_config(cfg.env_config_path)
+    wm_cfg = load_world_model_config(cfg.wm_config_path)
+    eval_cfg = load_primitive_eval_config(cfg.eval_config_path)
+    env = Piano88Bio22Env(cfg=env_cfg)
+
+    ckpt = torch.load(cfg.wm_checkpoint_path, map_location="cpu", weights_only=False)
+    obs_mean = ckpt["obs_mean"].astype(np.float32)
+    obs_std = ckpt["obs_std"].astype(np.float32)
+
+    wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window).to(dev)
+    wm.load_state_dict(ckpt["model_state_dict"])
+
+    policy = GoalConditionedTokenController(cfg.policy, wm_cfg.model.d_token).to(dev)
+    opt_wm = torch.optim.AdamW(wm.parameters(), lr=cfg.dyna.wm_lr, weight_decay=wm_cfg.train.weight_decay)
+    opt_pol = torch.optim.AdamW(policy.parameters(), lr=cfg.dyna.imag_lr, weight_decay=cfg.dyna.imag_weight_decay)
+
+    print(
+        f"[{cfg.exp_name}] wm_params={wm.count_parameters():,} policy_params={policy.count_parameters():,} "
+        f"rounds={cfg.dyna.rounds} device={dev}"
+    )
+
+    replay: dict[str, np.ndarray] | None = None
+    t_start = time.perf_counter()
+    eval_history: list[dict[str, Any]] = []
+
+    for r in range(1, cfg.dyna.rounds + 1):
+        frac = (r - 1) / float(max(1, cfg.dyna.rounds - 1))
+        noise_std = cfg.dyna.noise_std_start + frac * (cfg.dyna.noise_std_end - cfg.dyna.noise_std_start)
+        seeds = [cfg.dyna.seed + r * 1000 + i for i in range(cfg.dyna.episodes_per_round)]
+
+        wm_cpu_state = {k: v.detach().cpu() for k, v in wm.state_dict().items()}
+        pol_cpu_state = {k: v.detach().cpu() for k, v in policy.state_dict().items()}
+
+        n_workers = max(1, min(cfg.dyna.workers, len(seeds)))
+        if n_workers == 1:
+            batch_data = _collect_rollout_chunk(
+                (cfg.env_config_path, cfg.wm_config_path, cfg.source_path, wm_cpu_state, pol_cpu_state, obs_mean, obs_std, seeds, noise_std)
+            )
+        else:
+            chunks: list[list[int]] = [[] for _ in range(n_workers)]
+            for idx, s in enumerate(seeds):
+                chunks[idx % n_workers].append(s)
+            task_args = [
+                (
+                    cfg.env_config_path,
+                    cfg.wm_config_path,
+                    cfg.source_path,
+                    wm_cpu_state,
+                    pol_cpu_state,
+                    obs_mean,
+                    obs_std,
+                    ch,
+                    noise_std,
+                )
+                for ch in chunks
+                if ch
+            ]
+            with ProcessPoolExecutor(max_workers=n_workers) as pool:
+                parts = list(pool.map(_collect_rollout_chunk, task_args))
+            batch_data = {k: np.concatenate([p[k] for p in parts], axis=0) for k in parts[0]}
+
+        if replay is None:
+            replay = batch_data
+        else:
+            replay = {
+                k: np.concatenate([replay[k], batch_data[k]], axis=0)[-cfg.dyna.replay_max_episodes :]
+                for k in replay
+            }
+
+        # 1. Co-adapt World Model on replay buffer
+        n_ep, t_plus_1, _ = replay["obs"].shape
+        hw = cfg.dyna.wm_rollout_horizon
+        sw = cfg.dyna.wm_window_stride
+        lo = env.obs_layout
+        fscale = env_cfg.obs_norm.force_scale_n
+        wo0, wof, wac, wd, wkv, wsv, wtip, wf, wd0, wkv0, wtip0, wf0 = [], [], [], [], [], [], [], [], [], [], [], []
+        for e in range(n_ep):
+            for t0 in range(0, t_plus_1 - 1 - hw, sw):
+                o0_r = replay["obs"][e, t0]
+                of_r = replay["obs"][e, t0 + 1 : t0 + 1 + hw]
+                wo0.append((o0_r - obs_mean) / obs_std)
+                wof.append((of_r - obs_mean) / obs_std)
+                wac.append(replay["actions"][e, t0 : t0 + hw])
+                wd.append(of_r[:, lo.local_depths])
+                wkv.append(of_r[:, lo.local_key_vels])
+                wsv.append(replay["local_strike_vel"][e, t0 + 1 : t0 + 1 + hw])
+                wtip.append(replay["tip_pos_rel"][e, t0 + 1 : t0 + 1 + hw])
+                wf.append(np.clip(replay["forces"][e, t0 + 1 : t0 + 1 + hw] / fscale, 0.0, 1.0))
+                wd0.append(o0_r[lo.local_depths])
+                wkv0.append(o0_r[lo.local_key_vels])
+                wtip0.append(replay["tip_pos_rel"][e, t0])
+                wf0.append(np.clip(replay["forces"][e, t0] / fscale, 0.0, 1.0))
+
+        wm_ds = TensorDataset(
+            torch.from_numpy(np.stack(wo0, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(wof, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(wac, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(wd, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(wkv, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(wsv, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(wtip, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(wf, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(wd0, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(wkv0, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(wtip0, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(wf0, axis=0).astype(np.float32)),
+        )
+        wm_loader = DataLoader(wm_ds, batch_size=cfg.dyna.wm_batch_size, shuffle=True, drop_last=True)
+        wm.train()
+        wm_loss_val = 0.0
+        for _ in range(cfg.dyna.wm_epochs_per_round):
+            for batch in wm_loader:
+                o0, of, ac, td, tkv, tsv, ttip, tf, d0, kv0, tip0, f0 = [x.to(dev) for x in batch]
+                h0_t = {"local_depths": d0, "local_key_vels": kv0, "tip_pos_rel": tip0, "forces_norm": f0}
+                loss, _ = compute_wm_loss(wm, o0, of, ac, td, tkv, tsv, ttip, tf, wm_cfg.loss, h0_targets=h0_t)
+                opt_wm.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(wm.parameters(), cfg.dyna.grad_clip_norm)
+                opt_wm.step()
+                wm.update_target_encoder(cfg.dyna.ema_tau)
+                wm_loss_val = float(loss.item())
+
+        # 2. Optimize Controller via Differentiable Latent Imagination (WM frozen)
+        hi = cfg.dyna.imag_horizon
+        si = cfg.dyna.imag_window_stride
+        io0, ig, itd, ild, itsv, itdx = [], [], [], [], [], []
+        for e in range(n_ep):
+            for t0 in range(0, t_plus_1 - 1 - hi, si):
+                io0.append((replay["obs"][e, t0] - obs_mean) / obs_std)
+                ig.append(replay["goals"][e, t0 : t0 + hi])
+                itd.append(replay["target_depths"][e, t0 : t0 + hi])
+                ild.append(replay["onset_lead"][e, t0 : t0 + hi])
+                itsv.append(replay["target_strike_vel"][e, t0 : t0 + hi])
+                itdx.append(replay["target_dx"][e, t0 : t0 + hi])
+
+        imag_ds = TensorDataset(
+            torch.from_numpy(np.stack(io0, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(ig, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(itd, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(ild, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(itsv, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(itdx, axis=0).astype(np.float32)),
+        )
+        imag_loader = DataLoader(imag_ds, batch_size=cfg.dyna.imag_batch_size, shuffle=True, drop_last=True)
+
+        wm.eval()
+        for p in wm.parameters():
+            p.requires_grad = False
+        policy.train()
+        agg_im: dict[str, float] = {}
+        n_im = 0
+        for _ in range(cfg.dyna.imag_epochs_per_round):
+            for batch in imag_loader:
+                o0, gs, td, ld, tsv, tdx = [x.to(dev) for x in batch]
+                loss, st = compute_imagination_loss(wm, policy, o0, gs, td, ld, tsv, tdx, cfg.imag_loss)
+                opt_pol.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(policy.parameters(), cfg.dyna.grad_clip_norm)
+                opt_pol.step()
+                for k, v in st.items():
+                    agg_im[k] = agg_im.get(k, 0.0) + v
+                n_im += 1
+        for p in wm.parameters():
+            p.requires_grad = True
+        for p in wm.target_encoder.parameters():
+            p.requires_grad = False
+
+        im_m = {k: round(v / max(1, n_im), 4) for k, v in agg_im.items()}
+        print(
+            f"  round {r:02d}/{cfg.dyna.rounds} | wm={wm_loss_val:.3f} "
+            f"imag={im_m['total']:.3f} (hit={im_m['hit']:.3f} wrong={im_m['wrong']:.3f} "
+            f"svel={im_m['svel']:.3f} col={im_m['col']:.3f})"
+        )
+
+        if r % cfg.dyna.eval_every_rounds == 0 or r == cfg.dyna.rounds:
+            wm_eval = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)
+            wm_eval.load_state_dict({k: v.detach().cpu() for k, v in wm.state_dict().items()})
+            wm_eval.eval()
+            pol_eval = GoalConditionedTokenController(cfg.policy, wm_cfg.model.d_token)
+            pol_eval.load_state_dict({k: v.detach().cpu() for k, v in policy.state_dict().items()})
+            pol_eval.eval()
+
+            @torch.no_grad()
+            def _act_fn(obs_np: np.ndarray, goal_np: np.ndarray) -> np.ndarray:
+                on = torch.from_numpy(((obs_np - obs_mean) / obs_std).astype(np.float32)).unsqueeze(0)
+                gt = torch.from_numpy(goal_np.astype(np.float32)).unsqueeze(0)
+                z_e = wm_eval.encode(on)
+                return pol_eval(z_e, gt).squeeze(0).numpy()
+
+            ev_rep = evaluate_controller(_act_fn, eval_cfg)
+            ov = ev_rep["overall"]
+            print(
+                f"    [EVAL r{r:02d}] FrameF1={ov['frame_f1']:.4f} OnsetF1={ov['onset_f1_50ms']:.4f} "
+                f"NoteOffF1={ov['note_offset_f1']:.4f} VelMAE={ov['vel_mae']:.3f} VelCorr={ov['vel_corr']:.3f} "
+                f"Sep={ov['min_tip_sep_mean_mm']:.1f}mm Cross={ov['crossing_rate']*100:.2f}%"
+            )
+            eval_history.append({"round": r, "eval": ev_rep})
+
+    train_sec = round(time.perf_counter() - t_start, 2)
+    out_dir = Path(cfg.checkpoint_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "exp_name": cfg.exp_name,
+            "wm_state_dict": wm.state_dict(),
+            "policy_state_dict": policy.state_dict(),
+            "obs_mean": obs_mean,
+            "obs_std": obs_std,
+            "wm_config_path": cfg.wm_config_path,
+            "env_config_path": cfg.env_config_path,
+        },
+        out_dir / "controller.pt",
+    )
+    report = {
+        "exp_name": cfg.exp_name,
+        "train_sec": train_sec,
+        "final_eval": eval_history[-1]["eval"] if eval_history else {},
+        "eval_history": eval_history,
+    }
+    with (out_dir / "eval_report.json").open("w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+
+    print(f"[{cfg.exp_name}] finished in {train_sec}s -> {out_dir / 'eval_report.json'}")
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train Stage B Embodied Controller via Latent Imagination.")
+    parser.add_argument("--config", type=str, required=True)
+    args = parser.parse_args()
+    cfg = load_controller_config(args.config)
+    train_controller(cfg)
+
+
+if __name__ == "__main__":
+    main()
