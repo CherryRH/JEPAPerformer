@@ -1,0 +1,298 @@
+"""Embodied JEPA World Models: Monolithic MLP baseline and Factorized Self/Instrument Token JEPA."""
+
+from __future__ import annotations
+
+import copy
+from abc import ABC, abstractmethod
+
+import torch
+import torch.nn as nn
+
+from src.contracts.types import ObsLayout
+from src.world_model.config import WMArchConfig
+
+
+class BaseEmbodiedWorldModel(nn.Module, ABC):
+    """Unified interface for all embodied hand world models evaluated by eval/world_model_eval.py."""
+
+    @abstractmethod
+    def encode(self, obs_norm: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+    @abstractmethod
+    def encode_target(self, obs_norm: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+    @abstractmethod
+    def predict_step(self, z: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+    def rollout(self, z0: torch.Tensor, act_seq: torch.Tensor) -> torch.Tensor:
+        """Open-loop multi-step rollout: z0 (B, ...), act_seq (B, H, act_dim) -> (B, H, ...)."""
+        z = z0
+        preds: list[torch.Tensor] = []
+        for h in range(act_seq.shape[1]):
+            z = self.predict_step(z, act_seq[:, h])
+            preds.append(z)
+        return torch.stack(preds, dim=1)
+
+    @abstractmethod
+    def predict_probes(self, z: torch.Tensor) -> dict[str, torch.Tensor]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def pool_latent(self, z: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+    @torch.no_grad()
+    def update_target_encoder(self, tau: float) -> None:
+        for p_online, p_target in zip(self.encoder.parameters(), self.target_encoder.parameters()):
+            p_target.data.mul_(tau).add_(p_online.data, alpha=1.0 - tau)
+
+    def count_parameters(self) -> int:
+        return sum(p.numel() for p in self.parameters() if p.requires_grad)
+
+
+def _build_mlp(in_dim: int, hidden_dim: int, out_dim: int, n_layers: int) -> nn.Sequential:
+    layers: list[nn.Module] = []
+    cur = in_dim
+    for _ in range(max(1, n_layers - 1)):
+        layers.extend([nn.Linear(cur, hidden_dim), nn.LayerNorm(hidden_dim), nn.SiLU()])
+        cur = hidden_dim
+    layers.append(nn.Linear(cur, out_dim))
+    return nn.Sequential(*layers)
+
+
+class MonolithicMLPJEPA(BaseEmbodiedWorldModel):
+    """Exp W53-WM-01 baseline: monolithic vector latent state with residual MLP dynamics."""
+
+    def __init__(self, arch_cfg: WMArchConfig, layout: ObsLayout, act_dim: int, local_keys: int) -> None:
+        super().__init__()
+        self.layout = layout
+        self.local_keys = local_keys
+        d = arch_cfg.latent_dim
+        h = arch_cfg.hidden_dim
+
+        self.encoder = nn.Sequential(
+            _build_mlp(layout.obs_dim, h, d, arch_cfg.enc_layers),
+            nn.LayerNorm(d),
+        )
+        self.target_encoder = copy.deepcopy(self.encoder)
+        for p in self.target_encoder.parameters():
+            p.requires_grad = False
+
+        self.pred_net = _build_mlp(d + act_dim, h, d, arch_cfg.pred_layers)
+        self.pred_norm = nn.LayerNorm(d)
+
+        self.depth_head = nn.Linear(d, local_keys)
+        self.key_vel_head = nn.Linear(d, local_keys)
+        self.strike_vel_head = nn.Linear(d, local_keys)
+        self.tip_pos_head = nn.Linear(d, 15)
+        self.force_head = nn.Linear(d, 5)
+
+    def encode(self, obs_norm: torch.Tensor) -> torch.Tensor:
+        return self.encoder(obs_norm)
+
+    def encode_target(self, obs_norm: torch.Tensor) -> torch.Tensor:
+        return self.target_encoder(obs_norm)
+
+    def predict_step(self, z: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
+        dz = self.pred_net(torch.cat([z, act], dim=-1))
+        return self.pred_norm(z + dz)
+
+    def predict_probes(self, z: torch.Tensor) -> dict[str, torch.Tensor]:
+        lead = z.shape[:-1]
+        return {
+            "local_depths": torch.sigmoid(self.depth_head(z)),
+            "local_key_vels": self.key_vel_head(z),
+            "local_strike_vel": torch.sigmoid(self.strike_vel_head(z)),
+            "tip_pos_rel": self.tip_pos_head(z).view(*lead, 5, 3),
+            "forces_norm": torch.sigmoid(self.force_head(z)),
+        }
+
+    def pool_latent(self, z: torch.Tensor) -> torch.Tensor:
+        return z
+
+
+class _PreLNTransformerBlock(nn.Module):
+    def __init__(self, d_model: int, n_heads: int, ffn_mult: int, dropout: float) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(d_model)
+        self.attn = nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, d_model * ffn_mult),
+            nn.GELU(),
+            nn.Linear(d_model * ffn_mult, d_model),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm1(x)
+        attn_out, _ = self.attn(h, h, h, need_weights=False)
+        x = x + attn_out
+        x = x + self.ffn(self.norm2(x))
+        return x
+
+
+class _FactorizedEntityEncoder(nn.Module):
+    """Factorize raw Markov obs into instrument-agnostic Self-Body tokens + Local Instrument Field tokens."""
+
+    def __init__(self, layout: ObsLayout, local_keys: int, d_token: int, n_heads: int, n_layers: int, ffn_mult: int, dropout: float) -> None:
+        super().__init__()
+        self.layout = layout
+        self.local_keys = local_keys
+        self.n_tokens = 1 + 5 + local_keys
+
+        # Self-Body: Wrist (5 q + 5 v + 5 prev_act = 15D)
+        self.wrist_proj = nn.Sequential(nn.Linear(15, d_token), nn.LayerNorm(d_token), nn.SiLU(), nn.Linear(d_token, d_token))
+
+        # Self-Body: Shared Finger Physics Encoder (kinematics projected to 16D + universal 5D tip/tactile state)
+        self.thumb_kin_proj = nn.Linear(15, 16)
+        self.finger4_kin_proj = nn.Linear(9, 16)
+        self.finger_shared = nn.Sequential(nn.Linear(21, d_token), nn.LayerNorm(d_token), nn.SiLU(), nn.Linear(d_token, d_token))
+
+        # Instrument Contact-Element Field: per-key [slot_offset_norm, depth, key_vel, pressed] -> 4D
+        self.key_shared = nn.Sequential(nn.Linear(4, d_token), nn.LayerNorm(d_token), nn.SiLU(), nn.Linear(d_token, d_token))
+
+        self.token_pos_emb = nn.Parameter(torch.randn(1, self.n_tokens, d_token) * 0.02)
+        self.blocks = nn.ModuleList([_PreLNTransformerBlock(d_token, n_heads, ffn_mult, dropout) for _ in range(n_layers)])
+        self.out_norm = nn.LayerNorm(d_token)
+
+        offsets = torch.linspace(-1.0, 1.0, steps=local_keys)
+        self.register_buffer("slot_offsets", offsets, persistent=False)
+
+    def forward(self, obs_norm: torch.Tensor) -> torch.Tensor:
+        lead = obs_norm.shape[:-1]
+        x = obs_norm.reshape(-1, obs_norm.shape[-1])
+        bsz = x.shape[0]
+        lo = self.layout
+
+        # 1. Wrist token: (B, 1, d_token)
+        wq = x[:, lo.wrist_q]
+        wv = x[:, lo.wrist_v]
+        wa = x[:, lo.prev_act_norm][:, :5]
+        t_wrist = self.wrist_proj(torch.cat([wq, wv, wa], dim=-1)).unsqueeze(1)
+
+        # 2. Five finger tokens: (B, 5, d_token)
+        fq = x[:, lo.finger_q]
+        fv = x[:, lo.finger_v]
+        fa = x[:, lo.prev_act_norm][:, 5:]
+        tip_h = x[:, lo.tip_heights]
+        tip_x = x[:, lo.tip_x_rel]
+        tip_y = x[:, lo.tip_y_rel]
+        tip_vz = x[:, lo.tip_z_vels]
+        forces = x[:, lo.forces_norm]
+
+        # Thumb (5 DoF)
+        th_kin = self.thumb_kin_proj(torch.cat([fq[:, :5], fv[:, :5], fa[:, :5]], dim=-1))
+        # Fingers 1..4 (4 x 3 DoF)
+        f4_q = fq[:, 5:].view(bsz, 4, 3)
+        f4_v = fv[:, 5:].view(bsz, 4, 3)
+        f4_a = fa[:, 5:].view(bsz, 4, 3)
+        f4_kin = self.finger4_kin_proj(torch.cat([f4_q, f4_v, f4_a], dim=-1))  # (B, 4, 16)
+        all_kin = torch.cat([th_kin.unsqueeze(1), f4_kin], dim=1)  # (B, 5, 16)
+
+        tip_state = torch.stack([tip_x, tip_y, tip_h, tip_vz, forces], dim=-1)  # (B, 5, 5)
+        t_fingers = self.finger_shared(torch.cat([all_kin, tip_state], dim=-1))  # (B, 5, d_token)
+
+        # 3. Local instrument contact-element tokens: (B, local_keys, d_token)
+        kd = x[:, lo.local_depths]
+        kv = x[:, lo.local_key_vels]
+        kp = x[:, lo.local_pressed]
+        slot_off = self.slot_offsets.unsqueeze(0).expand(bsz, -1)
+        key_feats = torch.stack([slot_off, kd, kv, kp], dim=-1)
+        t_keys = self.key_shared(key_feats)
+
+        tokens = torch.cat([t_wrist, t_fingers, t_keys], dim=1) + self.token_pos_emb
+        for blk in self.blocks:
+            tokens = blk(tokens)
+        tokens = self.out_norm(tokens)
+        return tokens.view(*lead, self.n_tokens, -1)
+
+
+class FactorizedTokenJEPA(BaseEmbodiedWorldModel):
+    """Exp W53-WM-02: Factorized Self-Body (wrist + 5 fingers) x Instrument Contact Field Token JEPA."""
+
+    def __init__(self, arch_cfg: WMArchConfig, layout: ObsLayout, act_dim: int, local_keys: int) -> None:
+        super().__init__()
+        self.layout = layout
+        self.local_keys = local_keys
+        self.d_token = arch_cfg.d_token
+
+        self.encoder = _FactorizedEntityEncoder(
+            layout=layout,
+            local_keys=local_keys,
+            d_token=arch_cfg.d_token,
+            n_heads=arch_cfg.n_heads,
+            n_layers=arch_cfg.enc_layers,
+            ffn_mult=arch_cfg.ffn_mult,
+            dropout=arch_cfg.dropout,
+        )
+        self.target_encoder = copy.deepcopy(self.encoder)
+        for p in self.target_encoder.parameters():
+            p.requires_grad = False
+
+        # Factorized action injection into corresponding physical body tokens
+        self.act_wrist_proj = nn.Linear(5, arch_cfg.d_token)
+        self.act_thumb_proj = nn.Linear(5, arch_cfg.d_token)
+        self.act_finger4_proj = nn.Linear(3, arch_cfg.d_token)
+
+        self.pred_blocks = nn.ModuleList(
+            [_PreLNTransformerBlock(arch_cfg.d_token, arch_cfg.n_heads, arch_cfg.ffn_mult, arch_cfg.dropout) for _ in range(arch_cfg.pred_layers)]
+        )
+        self.pred_norm = nn.LayerNorm(arch_cfg.d_token)
+
+        # Entity-aligned physical & proprioceptive probe heads
+        self.tip_pos_head = nn.Linear(arch_cfg.d_token, 3)
+        self.force_head = nn.Linear(arch_cfg.d_token, 1)
+        self.key_probe_head = nn.Linear(arch_cfg.d_token, 3)  # depth, key_vel, strike_vel
+
+    def encode(self, obs_norm: torch.Tensor) -> torch.Tensor:
+        return self.encoder(obs_norm)
+
+    def encode_target(self, obs_norm: torch.Tensor) -> torch.Tensor:
+        return self.target_encoder(obs_norm)
+
+    def predict_step(self, z: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
+        # z: (B, 1 + 5 + local_keys, d_token), act: (B, 22)
+        bsz = z.shape[0]
+        a_wrist = self.act_wrist_proj(act[:, :5]).unsqueeze(1)
+        a_thumb = self.act_thumb_proj(act[:, 5:10]).unsqueeze(1)
+        a_f4 = self.act_finger4_proj(act[:, 10:].view(bsz, 4, 3))
+        a_keys = torch.zeros(bsz, self.local_keys, self.d_token, device=z.device, dtype=z.dtype)
+        act_tokens = torch.cat([a_wrist, a_thumb, a_f4, a_keys], dim=1)
+
+        h = z + act_tokens
+        for blk in self.pred_blocks:
+            h = blk(h)
+        return self.pred_norm(h)
+
+    def predict_probes(self, z: torch.Tensor) -> dict[str, torch.Tensor]:
+        z_fingers = z[..., 1:6, :]
+        z_keys = z[..., 6:, :]
+
+        tip_pos = self.tip_pos_head(z_fingers)
+        forces = torch.sigmoid(self.force_head(z_fingers)).squeeze(-1)
+        key_out = self.key_probe_head(z_keys)
+
+        return {
+            "local_depths": torch.sigmoid(key_out[..., 0]),
+            "local_key_vels": key_out[..., 1],
+            "local_strike_vel": torch.sigmoid(key_out[..., 2]),
+            "tip_pos_rel": tip_pos,
+            "forces_norm": forces,
+        }
+
+    def pool_latent(self, z: torch.Tensor) -> torch.Tensor:
+        z_wrist = z[..., 0, :]
+        z_fingers_mean = z[..., 1:6, :].mean(dim=-2)
+        z_keys_mean = z[..., 6:, :].mean(dim=-2)
+        return torch.cat([z_wrist, z_fingers_mean, z_keys_mean], dim=-1)
+
+
+def build_world_model(arch_cfg: WMArchConfig, layout: ObsLayout, act_dim: int, local_keys: int) -> BaseEmbodiedWorldModel:
+    if arch_cfg.arch == "mlp":
+        return MonolithicMLPJEPA(arch_cfg, layout, act_dim, local_keys)
+    if arch_cfg.arch == "token":
+        return FactorizedTokenJEPA(arch_cfg, layout, act_dim, local_keys)
+    raise ValueError(f"Unknown world model arch={arch_cfg.arch!r}; expected 'mlp' or 'token'.")

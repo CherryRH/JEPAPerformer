@@ -10,13 +10,14 @@
 ```text
 JEPAPerformer/
 ├── AGENTS.md                 # 工程规范、零魔法数字红线与交付自检
-├── configs/                  # 唯一参数配置源（物理、模型、控制、评测）
-│   └── env/piano88_bio22.yaml
+├── configs/                  # 唯一参数配置源（env / data / world_model / eval）
 ├── src/
 │   ├── contracts/            # Tier 1 / Tier 2 解耦契约（MotorCommand / GoalHorizon）
-│   └── env/                  # 88 键 MuJoCo 钢琴 + bio22 22-DoF 灵巧手仿真
+│   ├── env/                  # 88 键 MuJoCo 钢琴 + bio22 22-DoF 灵巧手仿真
+│   ├── data/                 # 无乐谱物理探索交互采样器
+│   └── world_model/          # Stage A 具身 JEPA 世界模型（MLP / 实体解耦 Token）
 ├── eval/                     # 只读泛化评测套件（受保护，禁止刷分修改）
-├── tests/                    # 契约单元测试与物理可达性/力度回归测试
+├── tests/                    # 契约、物理回归与世界模型单元测试
 ├── web/                      # Three.js 3D 可视化前端
 └── docs/weekly/              # 活跃周报与 archive/ 历史周报归档
 ```
@@ -24,14 +25,18 @@ JEPAPerformer/
 ## 常用命令（Windows PowerShell 5.1）
 
 ```powershell
-# 安装依赖
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-
 # 运行单元测试与物理回归测试
 .\.venv\Scripts\pytest.exe -v tests/
+
+# 采集 Stage A 无乐谱物理探索数据
+.\.venv\Scripts\python.exe -m src.data.exploration --config configs/data/explore_base.yaml
+
+# 训练并自动在只读 eval/world_model_eval.py 上评测世界模型
+.\.venv\Scripts\python.exe -m src.world_model.train --config configs/world_model/wm_token_v3.yaml
 ```
 
 ## 核心接口契约
 
-- **输入（Tier 1 → Tier 2）**：`list[KeyStrokeCommand]`（键位、起音时间、保持时值、目标力度），经 `encode_goal_horizon()` 投影为手心平移等变 `(max_events, 7)` 连续前瞻张量。
-- **物理环境（`src/env/`）**：88 键（A0–C8）+ `bio22` 22-DoF 仿生右手，`136D` 平移等变 Markov 观测、`22D` 归一化动作，内置琴键击键峰值角速度物理力度传感与 `snapshot()/restore()`。
+- **输入（Tier 1 → Tier 2）**：`list[KeyStrokeCommand]`，经 `encode_goal_horizon()` 投影为手心平移等变 `(max_events, 7)` 连续前瞻张量。
+- **物理环境（`src/env/`）**：88 键 + `bio22` 22-DoF 仿生右手，`136D` 平移等变 Markov 观测、`22D` 归一化动作，内置击键峰值角速度物理力度传感与 `snapshot()/restore()`。
+- **具身世界模型（`src/world_model/`）**：`BaseEmbodiedWorldModel` 统一接口，将自身本体（`wrist + 5 shared fingers`）与局部乐器接触场（`15 local keys`）实体解耦，支持多步开环推演与物理/本体探针解码。
