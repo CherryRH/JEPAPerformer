@@ -69,6 +69,7 @@ class ImagLossConfig:
     w_abd_reg: float
     w_effort: float
     horizon_decay: float
+    wrist_deadzone_dx: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -158,6 +159,7 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
             w_abd_reg=float(il["w_abd_reg"]),
             w_effort=float(il["w_effort"]),
             horizon_decay=float(il["horizon_decay"]),
+            wrist_deadzone_dx=float(il.get("wrist_deadzone_dx", 0.0)),
         ),
         source_path=str(path),
     )

@@ -361,9 +361,16 @@ def compute_imagination_loss(
         else:
             l_svel = torch.tensor(0.0, device=device)
 
-        # Wrist alignment: encourage wrist_dx (act[:, 0]) in direction of target_dx
-        desired_wx = torch.clamp(target_dx[:, h] * 2.5, -1.0, 1.0)
-        l_wrist = F.smooth_l1_loss(act[:, 0], desired_wx)
+        # Wrist alignment: sound-first deadzone (zero attractor when target is inside natural hand span)
+        tdx_h = target_dx[:, h]
+        if loss_cfg.wrist_deadzone_dx > 0.0:
+            excess_dx = torch.sign(tdx_h) * F.relu(tdx_h.abs() - loss_cfg.wrist_deadzone_dx)
+            out_of_span = (tdx_h.abs() > loss_cfg.wrist_deadzone_dx).float()
+            desired_wx = torch.clamp(excess_dx * 2.5, -1.0, 1.0)
+            l_wrist = (F.smooth_l1_loss(act[:, 0], desired_wx, reduction="none") * out_of_span).mean()
+        else:
+            desired_wx = torch.clamp(tdx_h * 2.5, -1.0, 1.0)
+            l_wrist = F.smooth_l1_loss(act[:, 0], desired_wx)
 
         # Anti-collision hinge on adjacent fingertip X-separation
         tip_x = probes["tip_pos_rel"][:, :, 0]  # (B, 5)
