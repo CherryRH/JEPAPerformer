@@ -56,6 +56,8 @@ class DynaConfig:
     hindsight_lr: float = 0.0005
     hindsight_horizon: int = 8
     hindsight_min_note_dur_sec: float = 0.03
+    hindsight_filter_clean: bool = False
+    hindsight_min_retrigger_gap_sec: float = 0.08
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,9 @@ class ImagLossConfig:
     w_effort: float
     horizon_decay: float
     wrist_deadzone_dx: float = 0.0
+    wrong_barrier_thresh: float = 0.12
+    wrong_barrier_weight: float = 0.0
+    w_hold_vel: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -90,6 +95,7 @@ class ControllerConfig:
     imag_loss: ImagLossConfig
     critic: CriticConfig = CriticConfig()
     mpc: MPCConfig = MPCConfig()
+    init_checkpoint_path: str = ""
     source_path: str = ""
 
 
@@ -181,6 +187,8 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
             hindsight_lr=float(d.get("hindsight_lr", 0.0005)),
             hindsight_horizon=int(d.get("hindsight_horizon", 8)),
             hindsight_min_note_dur_sec=float(d.get("hindsight_min_note_dur_sec", 0.03)),
+            hindsight_filter_clean=bool(d.get("hindsight_filter_clean", False)),
+            hindsight_min_retrigger_gap_sec=float(d.get("hindsight_min_retrigger_gap_sec", 0.08)),
         ),
         imag_loss=ImagLossConfig(
             target_press_depth=float(il["target_press_depth"]),
@@ -196,8 +204,12 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
             w_effort=float(il["w_effort"]),
             horizon_decay=float(il["horizon_decay"]),
             wrist_deadzone_dx=float(il.get("wrist_deadzone_dx", 0.0)),
+            wrong_barrier_thresh=float(il.get("wrong_barrier_thresh", 0.12)),
+            wrong_barrier_weight=float(il.get("wrong_barrier_weight", 0.0)),
+            w_hold_vel=float(il.get("w_hold_vel", 0.0)),
         ),
         critic=critic_cfg,
         mpc=mpc_cfg,
+        init_checkpoint_path=str(raw.get("init_checkpoint_path", "")),
         source_path=str(path),
     )

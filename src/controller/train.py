@@ -81,6 +81,41 @@ def build_hindsight_commands(
     return cmds
 
 
+def build_hindsight_clean_mask(
+    hs_cmds: list[KeyStrokeCommand],
+    ep_times: np.ndarray,
+    key_is_black: np.ndarray,
+    forbid_black: bool,
+    min_retrigger_gap_sec: float,
+) -> np.ndarray:
+    """Return boolean mask (T,) marking timesteps free of retriggers, adjacent semitone smashes, and forbidden black keys."""
+    t_len = len(ep_times)
+    clean = np.ones(t_len, dtype=bool)
+    dirty_intervals: list[tuple[float, float]] = []
+
+    # 1. Mark forbidden black-key triggers as dirty
+    if forbid_black:
+        for c in hs_cmds:
+            if key_is_black[c.key_index]:
+                dirty_intervals.append((c.onset_sec - 0.10, c.onset_sec + c.duration_sec + 0.06))
+
+    # 2. Mark rapid same-key retriggers and adjacent semitone smashes (|k1 - k2| == 1) as dirty
+    for i, c1 in enumerate(hs_cmds):
+        e1 = c1.onset_sec + c1.duration_sec
+        for j in range(i + 1, len(hs_cmds)):
+            c2 = hs_cmds[j]
+            if c2.onset_sec > e1 + min_retrigger_gap_sec:
+                break
+            if c1.key_index == c2.key_index and (c2.onset_sec - e1) < min_retrigger_gap_sec:
+                dirty_intervals.append((c1.onset_sec - 0.08, c2.onset_sec + c2.duration_sec + 0.06))
+            elif abs(c1.key_index - c2.key_index) == 1 and c2.onset_sec <= e1:
+                dirty_intervals.append((c1.onset_sec - 0.08, max(e1, c2.onset_sec + c2.duration_sec) + 0.06))
+
+    for t_lo, t_hi in dirty_intervals:
+        clean &= ~((ep_times >= t_lo) & (ep_times <= t_hi))
+    return clean
+
+
 def _compute_real_step_reward(
     commands: list[KeyStrokeCommand],
     matched_cmds: set[int],
@@ -220,7 +255,7 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
     max_ev = env_cfg.goal_horizon.max_events
     lead_sec = ctrl_cfg.dyna.onset_lead_steps * env.control_dt
 
-    obs_list, act_list, goal_list, hs_goal_list = [], [], [], []
+    obs_list, act_list, goal_list, hs_goal_list, hs_clean_list = [], [], [], [], []
     tip_list, force_list, svel_list, rew_list = [], [], [], []
     td_list, lead_list, tsvel_list, tdx_list = [], [], [], []
 
@@ -317,6 +352,13 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
             end_time_sec=float(env.data.time),
             min_dur_sec=ctrl_cfg.dyna.hindsight_min_note_dur_sec,
         )
+        hs_clean = build_hindsight_clean_mask(
+            hs_cmds,
+            ep_times,
+            env.key_is_black,
+            forbid_black=prim_cfg.white_keys_only,
+            min_retrigger_gap_sec=ctrl_cfg.dyna.hindsight_min_retrigger_gap_sec,
+        )
         for t in range(n_steps):
             ep_hs_goal[t] = env.encode_goal_horizon(hs_cmds, current_time=float(ep_times[t]), wrist_x=float(ep_wx[t]))
 
@@ -324,6 +366,7 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
         act_list.append(ep_act)
         goal_list.append(ep_goal)
         hs_goal_list.append(ep_hs_goal)
+        hs_clean_list.append(hs_clean)
         tip_list.append(ep_tips)
         force_list.append(ep_forces)
         svel_list.append(ep_svel)
@@ -338,6 +381,7 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
         "actions": np.stack(act_list, axis=0),
         "goals": np.stack(goal_list, axis=0),
         "hs_goals": np.stack(hs_goal_list, axis=0),
+        "hs_clean": np.stack(hs_clean_list, axis=0),
         "tip_pos_rel": np.stack(tip_list, axis=0),
         "forces": np.stack(force_list, axis=0),
         "local_strike_vel": np.stack(svel_list, axis=0),
@@ -393,6 +437,7 @@ def compute_imagination_loss(
     l_hit_acc = torch.tensor(0.0, device=device)
     l_wrong_acc = torch.tensor(0.0, device=device)
     l_svel_acc = torch.tensor(0.0, device=device)
+    l_hold_vel_acc = torch.tensor(0.0, device=device)
     l_wrist_acc = torch.tensor(0.0, device=device)
     l_col_acc = torch.tensor(0.0, device=device)
     l_smooth_acc = torch.tensor(0.0, device=device)
@@ -428,7 +473,12 @@ def compute_imagination_loss(
         wrong_mask = (~hit_mask) & (lead < 0.5)
         if torch.any(wrong_mask):
             if loss_cfg.wrong_key_sum:
-                l_wrong = (pred_d.pow(2) * wrong_mask.float()).sum(dim=-1).mean()
+                per_key_wrong = pred_d.pow(2)
+                if loss_cfg.wrong_barrier_weight > 0.0:
+                    per_key_wrong = per_key_wrong + loss_cfg.wrong_barrier_weight * F.relu(
+                        pred_d - loss_cfg.wrong_barrier_thresh
+                    )
+                l_wrong = (per_key_wrong * wrong_mask.float()).sum(dim=-1).mean()
             else:
                 l_wrong = pred_d[wrong_mask].pow(2).mean()
         else:
@@ -439,6 +489,13 @@ def compute_imagination_loss(
             l_svel = F.smooth_l1_loss(probes["local_strike_vel"][sv_mask], target_svel[:, h][sv_mask], beta=0.05)
         else:
             l_svel = torch.tensor(0.0, device=device)
+
+        # Hold-phase key velocity damping (prevents 0.56 <-> 0.34 spring bounce retriggers)
+        hold_steady_mask = hit_mask & (~sv_mask)
+        if loss_cfg.w_hold_vel > 0.0 and torch.any(hold_steady_mask):
+            l_hold_vel = probes["local_key_vels"][hold_steady_mask].pow(2).mean()
+        else:
+            l_hold_vel = torch.tensor(0.0, device=device)
 
         # Wrist alignment: sound-first deadzone (zero attractor when target is inside natural hand span)
         tdx_h = target_dx[:, h]
@@ -464,6 +521,7 @@ def compute_imagination_loss(
         l_hit_acc = l_hit_acc + w * l_hit
         l_wrong_acc = l_wrong_acc + w * l_wrong
         l_svel_acc = l_svel_acc + w * l_svel
+        l_hold_vel_acc = l_hold_vel_acc + w * l_hold_vel
         l_wrist_acc = l_wrist_acc + w * l_wrist
         l_col_acc = l_col_acc + w * l_col
         l_smooth_acc = l_smooth_acc + w * l_smooth
@@ -474,6 +532,7 @@ def compute_imagination_loss(
     l_hit_m = l_hit_acc * inv_h
     l_wrong_m = l_wrong_acc * inv_h
     l_svel_m = l_svel_acc * inv_h
+    l_hold_vel_m = l_hold_vel_acc * inv_h
     l_wrist_m = l_wrist_acc * inv_h
     l_col_m = l_col_acc * inv_h
     l_smooth_m = l_smooth_acc * inv_h
@@ -484,6 +543,7 @@ def compute_imagination_loss(
         loss_cfg.w_hit * l_hit_m
         + loss_cfg.w_wrong * l_wrong_m
         + loss_cfg.w_strike_vel * l_svel_m
+        + loss_cfg.w_hold_vel * l_hold_vel_m
         + loss_cfg.w_wrist_align * l_wrist_m
         + loss_cfg.w_collision * l_col_m
         + loss_cfg.w_smooth * l_smooth_m
@@ -518,9 +578,17 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
     obs_std = ckpt["obs_std"].astype(np.float32)
 
     wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window).to(dev)
-    wm.load_state_dict(ckpt["model_state_dict"])
-
     policy = GoalConditionedTokenController(cfg.policy, wm_cfg.model.d_token).to(dev)
+
+    if cfg.init_checkpoint_path and Path(cfg.init_checkpoint_path).exists():
+        init_ckpt = torch.load(cfg.init_checkpoint_path, map_location="cpu", weights_only=False)
+        obs_mean = init_ckpt["obs_mean"].astype(np.float32)
+        obs_std = init_ckpt["obs_std"].astype(np.float32)
+        wm.load_state_dict(init_ckpt["wm_state_dict"])
+        policy.load_state_dict(init_ckpt["policy_state_dict"])
+        print(f"[{cfg.exp_name}] warm-started WM + Policy from {cfg.init_checkpoint_path}")
+    else:
+        wm.load_state_dict(ckpt["model_state_dict"])
     critic: TwinQLatentCritic | None = None
     opt_critic: torch.optim.Optimizer | None = None
     if cfg.critic.enabled:
@@ -661,41 +729,44 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
             ho, htx, hg, ha = [], [], [], []
             for e in range(n_ep):
                 for t0 in range(0, t_plus_1 - 1 - h_hs, s_hs):
+                    if cfg.dyna.hindsight_filter_clean and not bool(np.all(replay["hs_clean"][e, t0 : t0 + h_hs])):
+                        continue
                     o_raw_seq = replay["obs"][e, t0 : t0 + h_hs]
                     ho.append((o_raw_seq - obs_mean) / obs_std)
                     htx.append(o_raw_seq[:, lo.tip_x_rel] / x_scale)
                     hg.append(replay["hs_goals"][e, t0 : t0 + h_hs])
                     ha.append(replay["actions"][e, t0 : t0 + h_hs])
-            hs_ds = TensorDataset(
-                torch.from_numpy(np.stack(ho, axis=0).astype(np.float32)),
-                torch.from_numpy(np.stack(htx, axis=0).astype(np.float32)),
-                torch.from_numpy(np.stack(hg, axis=0).astype(np.float32)),
-                torch.from_numpy(np.stack(ha, axis=0).astype(np.float32)),
-            )
-            hs_loader = DataLoader(hs_ds, batch_size=cfg.dyna.imag_batch_size, shuffle=True, drop_last=True)
-            wm.eval()
-            policy.train()
-            hs_sum, hs_cnt = 0.0, 0
-            for _ in range(cfg.dyna.hindsight_epochs_per_round):
-                for ob_seq, tx_seq, g_seq, a_seq in hs_loader:
-                    ob_seq, tx_seq, g_seq, a_seq = ob_seq.to(dev), tx_seq.to(dev), g_seq.to(dev), a_seq.to(dev)
-                    with torch.no_grad():
-                        z_seq = wm.encode(ob_seq)
-                    hidden = policy.init_hidden(ob_seq.shape[0], dev, ob_seq.dtype)
-                    preds = []
-                    for step_i in range(h_hs):
-                        tx_i = tx_seq[:, step_i] if policy.use_pairwise_geom else None
-                        a_hat, hidden = policy.forward_with_state(z_seq[:, step_i], g_seq[:, step_i], hidden, tip_x_norm=tx_i)
-                        preds.append(a_hat)
-                    pred_seq = torch.stack(preds, dim=1)
-                    loss_hs = F.smooth_l1_loss(pred_seq, a_seq)
-                    opt_hs.zero_grad()
-                    loss_hs.backward()
-                    torch.nn.utils.clip_grad_norm_(policy.parameters(), cfg.dyna.grad_clip_norm)
-                    opt_hs.step()
-                    hs_sum += float(loss_hs.item())
-                    hs_cnt += 1
-            hs_loss_val = hs_sum / max(1, hs_cnt)
+            if len(ho) >= cfg.dyna.imag_batch_size:
+                hs_ds = TensorDataset(
+                    torch.from_numpy(np.stack(ho, axis=0).astype(np.float32)),
+                    torch.from_numpy(np.stack(htx, axis=0).astype(np.float32)),
+                    torch.from_numpy(np.stack(hg, axis=0).astype(np.float32)),
+                    torch.from_numpy(np.stack(ha, axis=0).astype(np.float32)),
+                )
+                hs_loader = DataLoader(hs_ds, batch_size=cfg.dyna.imag_batch_size, shuffle=True, drop_last=True)
+                wm.eval()
+                policy.train()
+                hs_sum, hs_cnt = 0.0, 0
+                for _ in range(cfg.dyna.hindsight_epochs_per_round):
+                    for ob_seq, tx_seq, g_seq, a_seq in hs_loader:
+                        ob_seq, tx_seq, g_seq, a_seq = ob_seq.to(dev), tx_seq.to(dev), g_seq.to(dev), a_seq.to(dev)
+                        with torch.no_grad():
+                            z_seq = wm.encode(ob_seq)
+                        hidden = policy.init_hidden(ob_seq.shape[0], dev, ob_seq.dtype)
+                        preds = []
+                        for step_i in range(h_hs):
+                            tx_i = tx_seq[:, step_i] if policy.use_pairwise_geom else None
+                            a_hat, hidden = policy.forward_with_state(z_seq[:, step_i], g_seq[:, step_i], hidden, tip_x_norm=tx_i)
+                            preds.append(a_hat)
+                        pred_seq = torch.stack(preds, dim=1)
+                        loss_hs = F.smooth_l1_loss(pred_seq, a_seq)
+                        opt_hs.zero_grad()
+                        loss_hs.backward()
+                        torch.nn.utils.clip_grad_norm_(policy.parameters(), cfg.dyna.grad_clip_norm)
+                        opt_hs.step()
+                        hs_sum += float(loss_hs.item())
+                        hs_cnt += 1
+                hs_loss_val = hs_sum / max(1, hs_cnt)
 
         # 1c. Train Twin-Q Latent Critic on exact real MuJoCo rewards (zero WM blur)
         critic_loss_val = 0.0

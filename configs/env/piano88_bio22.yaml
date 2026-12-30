@@ -9,7 +9,7 @@ simulation:
 keyboard:
   n_keys: 88
   midi_start: 21
-  enable_black_keys: false
+  enable_black_keys: true
   white_pitch_m: 0.0236
   white_center_index: 25.5
   default_wrist_midi: 64

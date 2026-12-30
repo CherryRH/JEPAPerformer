@@ -193,9 +193,17 @@ def test_strike_velocity_distinguishes_soft_vs_hard_keystroke() -> None:
 
 
 def test_white_keys_only_mode_hides_black_keys_from_scene() -> None:
-    env = Piano88Bio22Env()
-    assert not env.cfg.keyboard.enable_black_keys
-    desc = env.get_scene_descriptor()
-    key_bodies = [b for b in desc["bodies"] if b["key_index"] is not None]
-    assert len(key_bodies) == 52
-    assert all(not env.key_is_black[b["key_index"]] for b in key_bodies)
+    from dataclasses import replace
+    from src.env import load_env_config
+
+    env_full = Piano88Bio22Env()
+    assert env_full.cfg.keyboard.enable_black_keys
+    full_keys = [b for b in env_full.get_scene_descriptor()["bodies"] if b["key_index"] is not None]
+    assert len(full_keys) == 88
+
+    base_cfg = load_env_config()
+    cfg_white = replace(base_cfg, keyboard=replace(base_cfg.keyboard, enable_black_keys=False))
+    env_white = Piano88Bio22Env(cfg=cfg_white)
+    white_keys = [b for b in env_white.get_scene_descriptor()["bodies"] if b["key_index"] is not None]
+    assert len(white_keys) == 52
+    assert all(not env_white.key_is_black[b["key_index"]] for b in white_keys)

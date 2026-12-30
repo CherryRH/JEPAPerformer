@@ -175,3 +175,23 @@ def test_twin_q_critic_and_latent_mpc_planner() -> None:
     assert act_mpc.shape == (1, 22) and torch.isfinite(act_mpc).all()
     assert (act_mpc >= -1.0).all() and (act_mpc <= 1.0).all()
     assert next_h is not None
+
+
+def test_hindsight_clean_mask_rejects_black_keys_and_retriggers() -> None:
+    from src.contracts import KeyStrokeCommand
+    from src.controller.train import build_hindsight_clean_mask
+
+    env = Piano88Bio22Env()
+    times = np.linspace(0.0, 2.0, 101, dtype=np.float32)
+    c4_idx = env.midi_to_key[60].index
+    cs4_idx = env.midi_to_key[61].index  # black key
+    cmds = [
+        KeyStrokeCommand(c4_idx, 60, 0.20, 0.30, 0.7),   # clean white note
+        KeyStrokeCommand(cs4_idx, 61, 0.90, 0.20, 0.6),  # forbidden black key -> dirty around 0.9..1.1s
+        KeyStrokeCommand(c4_idx, 60, 1.40, 0.10, 0.7),   # rapid retrigger pair (gap 0.04s < 0.08s)
+        KeyStrokeCommand(c4_idx, 60, 1.54, 0.10, 0.7),
+    ]
+    mask = build_hindsight_clean_mask(cmds, times, env.key_is_black, forbid_black=True, min_retrigger_gap_sec=0.08)
+    assert bool(mask[15]) is True    # 0.30s clean white note
+    assert bool(mask[48]) is False   # 0.96s forbidden black key
+    assert bool(mask[75]) is False   # 1.50s inside retrigger pair
