@@ -10,6 +10,7 @@
 ## 入口文件说明
 - `env/piano88_bio22.yaml`：88 键钢琴 + `bio22` 22-DoF 灵巧手物理与 `GoalHorizon` 参数。
 - `data/explore_base.yaml`、`data/primitives_base.yaml`：Stage A 探索与 Stage B 键盘原语配置。
-- `world_model/wm_*.yaml`、`controller/exec_*.yaml`：世界模型与控制器配置。
+- `world_model/wm_mlp.yaml`、`world_model/wm_token_v4.yaml`：世界模型基线与实体解耦 Token 配置。
+- `controller/exec_coldstart.yaml`、`controller/exec_baseline.yaml`：控制器冷启与基线精修配置。
 - `eval/world_model.yaml`、`eval/primitives.yaml`：只读评测套件配置。
 - `workbench/default.yaml`：3D 具身键盘工作台服务端与实时随机原语推流配置。

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import torch
 
 from eval.primitive_eval import PrimitiveEvalConfig, evaluate_controller
-from src.controller import GoalConditionedTokenController, load_controller_config
+from src.controller import CriticConfig, GoalConditionedTokenController, MPCConfig, load_controller_config
 from src.controller.train import compute_imagination_loss
 from src.data.primitives import PRIMITIVE_CATEGORIES, load_primitives_config, sample_primitive_episode
 from src.env import Piano88Bio22Env, load_env_config
@@ -31,7 +33,17 @@ def test_all_keyboard_primitive_categories_generate_valid_commands() -> None:
 def test_goal_conditioned_controller_imagination_gradients_and_eval_smoke() -> None:
     env_cfg = load_env_config()
     wm_cfg = load_world_model_config("configs/world_model/wm_token_v4.yaml")
-    ctrl_cfg = load_controller_config("configs/controller/exec_base.yaml")
+    base_ctrl = load_controller_config("configs/controller/exec_baseline.yaml")
+    ctrl_cfg = dataclasses.replace(
+        base_ctrl,
+        policy=dataclasses.replace(
+            base_ctrl.policy,
+            use_gru=False,
+            independent_finger_heads=False,
+            history_warmup_steps=0,
+            use_pairwise_geom=False,
+        ),
+    )
     env = Piano88Bio22Env(cfg=env_cfg)
 
     wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)
@@ -78,7 +90,11 @@ def test_goal_conditioned_controller_imagination_gradients_and_eval_smoke() -> N
 def test_gru_controller_with_independent_finger_heads_and_history_warmup() -> None:
     env_cfg = load_env_config()
     wm_cfg = load_world_model_config("configs/world_model/wm_token_v4.yaml")
-    ctrl_cfg = load_controller_config("configs/controller/exec_v3_gru.yaml")
+    base_ctrl = load_controller_config("configs/controller/exec_baseline.yaml")
+    ctrl_cfg = dataclasses.replace(
+        base_ctrl,
+        policy=dataclasses.replace(base_ctrl.policy, use_pairwise_geom=False),
+    )
     env = Piano88Bio22Env(cfg=env_cfg)
 
     wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)
@@ -131,7 +147,7 @@ def test_build_hindsight_commands_from_note_events() -> None:
 def test_pairwise_geom_controller_forward_backward_and_empty_goal_safety() -> None:
     env_cfg = load_env_config()
     wm_cfg = load_world_model_config("configs/world_model/wm_token_v4.yaml")
-    ctrl_cfg = load_controller_config("configs/controller/exec_v5_geom.yaml")
+    ctrl_cfg = load_controller_config("configs/controller/exec_baseline.yaml")
     env = Piano88Bio22Env(cfg=env_cfg)
 
     wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)
@@ -154,8 +170,13 @@ def test_twin_q_critic_and_latent_mpc_planner() -> None:
     from src.controller import LatentMPCPlanner, TwinQLatentCritic
 
     env_cfg = load_env_config()
-    wm_cfg = load_world_model_config("configs/world_model/wm_token_white.yaml")
-    ctrl_cfg = load_controller_config("configs/controller/exec_v7_white_tdmpc.yaml")
+    wm_cfg = load_world_model_config("configs/world_model/wm_token_v4.yaml")
+    base_ctrl = load_controller_config("configs/controller/exec_baseline.yaml")
+    ctrl_cfg = dataclasses.replace(
+        base_ctrl,
+        critic=CriticConfig(enabled=True),
+        mpc=MPCConfig(enabled=True),
+    )
     env = Piano88Bio22Env(cfg=env_cfg)
 
     wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)

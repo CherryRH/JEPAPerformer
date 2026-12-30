@@ -262,7 +262,8 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
     for ep_seed in seeds:
         rng = np.random.default_rng(ep_seed)
         ep = sample_primitive_episode(env, prim_cfg, rng, duration_sec=ctrl_cfg.dyna.episode_duration_sec)
-        jitter = float(rng.uniform(-0.015, 0.015))
+        jitter_lim = ctrl_cfg.dyna.reset_wrist_jitter_m
+        jitter = float(rng.uniform(-jitter_lim, jitter_lim))
         obs = env.reset(seed=ep_seed, initial_wrist_x=ep.initial_wrist_x + jitter)
 
         ep_obs = np.zeros((n_steps + 1, env.obs_dim), dtype=np.float32)
@@ -485,9 +486,13 @@ def compute_imagination_loss(
         else:
             l_wrong = torch.tensor(0.0, device=device)
 
-        sv_mask = target_svel[:, h] > 0.05
+        sv_mask = target_svel[:, h] > loss_cfg.strike_vel_target_thresh
         if torch.any(sv_mask):
-            l_svel = F.smooth_l1_loss(probes["local_strike_vel"][sv_mask], target_svel[:, h][sv_mask], beta=0.05)
+            l_svel = F.smooth_l1_loss(
+                probes["local_strike_vel"][sv_mask],
+                target_svel[:, h][sv_mask],
+                beta=loss_cfg.strike_vel_smooth_beta,
+            )
         else:
             l_svel = torch.tensor(0.0, device=device)
 
@@ -503,10 +508,10 @@ def compute_imagination_loss(
         if loss_cfg.wrist_deadzone_dx > 0.0:
             excess_dx = torch.sign(tdx_h) * F.relu(tdx_h.abs() - loss_cfg.wrist_deadzone_dx)
             out_of_span = (tdx_h.abs() > loss_cfg.wrist_deadzone_dx).float()
-            desired_wx = torch.clamp(excess_dx * 2.5, -1.0, 1.0)
+            desired_wx = torch.clamp(excess_dx * loss_cfg.wrist_dx_gain, -1.0, 1.0)
             l_wrist = (F.smooth_l1_loss(act[:, 0], desired_wx, reduction="none") * out_of_span).mean()
         else:
-            desired_wx = torch.clamp(tdx_h * 2.5, -1.0, 1.0)
+            desired_wx = torch.clamp(tdx_h * loss_cfg.wrist_dx_gain, -1.0, 1.0)
             l_wrist = F.smooth_l1_loss(act[:, 0], desired_wx)
 
         # Anti-collision hinge on adjacent fingertip X-separation

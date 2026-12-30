@@ -13,8 +13,7 @@ web/dist/
 
 # Datasets & Model Checkpoints
 /data/
-checkpoints/*.pt
-checkpoints/**/*.pt
+/checkpoints/
 
 # OS / IDE
 .DS_Store

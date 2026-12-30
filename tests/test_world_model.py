@@ -33,7 +33,7 @@ def test_mlp_and_token_world_models_forward_backward_and_eval() -> None:
 
     eval_cfg = load_wm_eval_config()
 
-    for cfg_path in ("configs/world_model/wm_mlp.yaml", "configs/world_model/wm_token.yaml"):
+    for cfg_path in ("configs/world_model/wm_mlp.yaml", "configs/world_model/wm_token_v4.yaml"):
         wm_cfg = load_world_model_config(cfg_path)
         model = build_world_model(
             wm_cfg.model,

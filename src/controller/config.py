@@ -58,6 +58,7 @@ class DynaConfig:
     hindsight_min_note_dur_sec: float = 0.03
     hindsight_filter_clean: bool = False
     hindsight_min_retrigger_gap_sec: float = 0.08
+    reset_wrist_jitter_m: float = 0.015
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,9 @@ class ImagLossConfig:
     wrong_barrier_thresh: float = 0.12
     wrong_barrier_weight: float = 0.0
     w_hold_vel: float = 0.0
+    wrist_dx_gain: float = 2.5
+    strike_vel_target_thresh: float = 0.05
+    strike_vel_smooth_beta: float = 0.05
 
 
 @dataclass(frozen=True)
@@ -189,6 +193,7 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
             hindsight_min_note_dur_sec=float(d.get("hindsight_min_note_dur_sec", 0.03)),
             hindsight_filter_clean=bool(d.get("hindsight_filter_clean", False)),
             hindsight_min_retrigger_gap_sec=float(d.get("hindsight_min_retrigger_gap_sec", 0.08)),
+            reset_wrist_jitter_m=float(d.get("reset_wrist_jitter_m", 0.015)),
         ),
         imag_loss=ImagLossConfig(
             target_press_depth=float(il["target_press_depth"]),
@@ -207,6 +212,9 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
             wrong_barrier_thresh=float(il.get("wrong_barrier_thresh", 0.12)),
             wrong_barrier_weight=float(il.get("wrong_barrier_weight", 0.0)),
             w_hold_vel=float(il.get("w_hold_vel", 0.0)),
+            wrist_dx_gain=float(il.get("wrist_dx_gain", 2.5)),
+            strike_vel_target_thresh=float(il.get("strike_vel_target_thresh", 0.05)),
+            strike_vel_smooth_beta=float(il.get("strike_vel_smooth_beta", 0.05)),
         ),
         critic=critic_cfg,
         mpc=mpc_cfg,

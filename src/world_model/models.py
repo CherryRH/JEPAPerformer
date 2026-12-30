@@ -64,7 +64,7 @@ def _build_mlp(in_dim: int, hidden_dim: int, out_dim: int, n_layers: int) -> nn.
 
 
 class MonolithicMLPJEPA(BaseEmbodiedWorldModel):
-    """Exp W53-WM-01 baseline: monolithic vector latent state with residual MLP dynamics."""
+    """Monolithic vector latent world model with residual MLP transition dynamics."""
 
     def __init__(self, arch_cfg: WMArchConfig, layout: ObsLayout, act_dim: int, local_keys: int) -> None:
         super().__init__()
@@ -209,7 +209,7 @@ class _FactorizedEntityEncoder(nn.Module):
 
 
 class FactorizedTokenJEPA(BaseEmbodiedWorldModel):
-    """Exp W53-WM-02: Factorized Self-Body (wrist + 5 fingers) x Instrument Contact Field Token JEPA."""
+    """Factorized self-body (wrist + 5 fingers) x instrument contact field Token JEPA world model."""
 
     def __init__(self, arch_cfg: WMArchConfig, layout: ObsLayout, act_dim: int, local_keys: int) -> None:
         super().__init__()
