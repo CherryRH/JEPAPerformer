@@ -490,6 +490,8 @@ def compute_imagination_loss(
     hist_heard: torch.Tensor | None = None,
     local_key_x_norm0: torch.Tensor | None = None,
     local_key_is_black0: torch.Tensor | None = None,
+    critic: TwinQLatentCritic | None = None,
+    w_policy_q: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Differentiable H-step latent imagination loss optimizing GoalConditionedTokenController."""
     bsz, horizon, _, _ = goal_seq.shape
@@ -532,6 +534,7 @@ def compute_imagination_loss(
     abd_indices = (5, 7, 10, 13, 16, 19)
     cur_heard: torch.Tensor | None = heard0 if policy.use_heard_sound else None
     max_heard_ev = heard0.shape[1] if heard0 is not None else goal_seq.shape[2]
+    q_val_t = torch.tensor(0.0, device=device)
 
     for h in range(horizon):
         if policy.use_pairwise_geom:
@@ -542,6 +545,8 @@ def compute_imagination_loss(
         else:
             tx_h = None
         act, hidden = policy.forward_with_state(z, goal_seq[:, h], hidden, tip_x_norm=tx_h, heard_sound=cur_heard)
+        if h == 0 and critic is not None and w_policy_q > 0.0:
+            q_val_t = critic.forward_policy_value(z, goal_seq[:, 0], act, heard_sound=heard0).mean()
         z = wm.predict_step(z, act)
         probes = wm.predict_probes(z)
         w = h_w[h]
@@ -690,6 +695,7 @@ def compute_imagination_loss(
         + loss_cfg.w_smooth * l_smooth_m
         + loss_cfg.w_abd_reg * l_abd_m
         + loss_cfg.w_effort * l_effort_m
+        - w_policy_q * q_val_t
     )
 
     stats = {
@@ -702,6 +708,7 @@ def compute_imagination_loss(
         "wrist": float(l_wrist_m.item()),
         "col": float(l_col_m.item()),
         "smooth": float(l_smooth_m.item()),
+        "q_val": float(q_val_t.item()),
     }
     return total, stats
 
@@ -889,7 +896,7 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
         if cfg.dyna.hindsight_epochs_per_round > 0:
             h_hs = cfg.dyna.hindsight_horizon
             s_hs = max(2, h_hs // 2)
-            ho, htx, hg, ha = [], [], [], []
+            ho, htx, hg, hhs, ha = [], [], [], [], []
             for e in range(n_ep):
                 for t0 in range(0, t_plus_1 - 1 - h_hs, s_hs):
                     if cfg.dyna.hindsight_filter_clean and not bool(np.all(replay["hs_clean"][e, t0 : t0 + h_hs])):
@@ -898,12 +905,14 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                     ho.append((o_raw_seq - obs_mean) / obs_std)
                     htx.append(o_raw_seq[:, lo.tip_x_rel] / x_scale)
                     hg.append(replay["hs_goals"][e, t0 : t0 + h_hs])
+                    hhs.append(replay["heard_sounds"][e, t0 : t0 + h_hs])
                     ha.append(replay["actions"][e, t0 : t0 + h_hs])
             if len(ho) >= cfg.dyna.imag_batch_size:
                 hs_ds = TensorDataset(
                     torch.from_numpy(np.stack(ho, axis=0).astype(np.float32)),
                     torch.from_numpy(np.stack(htx, axis=0).astype(np.float32)),
                     torch.from_numpy(np.stack(hg, axis=0).astype(np.float32)),
+                    torch.from_numpy(np.stack(hhs, axis=0).astype(np.float32)),
                     torch.from_numpy(np.stack(ha, axis=0).astype(np.float32)),
                 )
                 hs_loader = DataLoader(hs_ds, batch_size=cfg.dyna.imag_batch_size, shuffle=True, drop_last=True)
@@ -911,15 +920,19 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                 policy.train()
                 hs_sum, hs_cnt = 0.0, 0
                 for _ in range(cfg.dyna.hindsight_epochs_per_round):
-                    for ob_seq, tx_seq, g_seq, a_seq in hs_loader:
-                        ob_seq, tx_seq, g_seq, a_seq = ob_seq.to(dev), tx_seq.to(dev), g_seq.to(dev), a_seq.to(dev)
+                    for ob_seq, tx_seq, g_seq, hs_seq, a_seq in hs_loader:
+                        ob_seq, tx_seq, g_seq = ob_seq.to(dev), tx_seq.to(dev), g_seq.to(dev)
+                        hs_seq, a_seq = hs_seq.to(dev), a_seq.to(dev)
                         with torch.no_grad():
                             z_seq = wm.encode(ob_seq)
                         hidden = policy.init_hidden(ob_seq.shape[0], dev, ob_seq.dtype)
                         preds = []
                         for step_i in range(h_hs):
                             tx_i = tx_seq[:, step_i] if policy.use_pairwise_geom else None
-                            a_hat, hidden = policy.forward_with_state(z_seq[:, step_i], g_seq[:, step_i], hidden, tip_x_norm=tx_i)
+                            hs_i = hs_seq[:, step_i] if policy.use_heard_sound else None
+                            a_hat, hidden = policy.forward_with_state(
+                                z_seq[:, step_i], g_seq[:, step_i], hidden, tip_x_norm=tx_i, heard_sound=hs_i
+                            )
                             preds.append(a_hat)
                         pred_seq = torch.stack(preds, dim=1)
                         loss_hs = F.smooth_l1_loss(pred_seq, a_seq)
@@ -1060,18 +1073,9 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                     rest_act_norm=rest_act_norm_t,
                     heard0=hs0, hist_heard=h_hs,
                     local_key_x_norm0=kx0, local_key_is_black0=kb0,
+                    critic=critic if use_critic_for_actor else None,
+                    w_policy_q=cfg.critic.w_policy_q if use_critic_for_actor else 0.0,
                 )
-                if use_critic_for_actor:
-                    assert critic is not None
-                    with torch.no_grad():
-                        z0_q = wm.encode(o0)
-                    tx0_arg = tx0 if policy.use_pairwise_geom else None
-                    hs0_pol = hs0 if policy.use_heard_sound else None
-                    a0_q, _ = policy.forward_with_state(z0_q, gs[:, 0], None, tip_x_norm=tx0_arg, heard_sound=hs0_pol)
-                    q_pol = critic.forward_policy_value(z0_q, gs[:, 0], a0_q, heard_sound=hs0)
-                    q_loss = -q_pol.mean()
-                    loss = loss + cfg.critic.w_policy_q * q_loss
-                    st["q_val"] = float(-q_loss.item())
                 opt_pol.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(policy.parameters(), cfg.dyna.grad_clip_norm)
