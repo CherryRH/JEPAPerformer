@@ -67,6 +67,8 @@ def get_rest_normalized_action(cfg: EnvConfig) -> np.ndarray:
     """Compute the normalized [-1, 1]^22 action corresponding to neutral playing hover."""
     ad = cfg.action_decode
     raw = np.zeros(22, dtype=np.float32)
+    raw[1] = float(np.clip(-ad.wrist_y_center / max(ad.wrist_y_scale, 1e-6), -1.0, 1.0))
+    raw[2] = float(np.clip(-ad.wrist_z_center / max(ad.wrist_z_scale, 1e-6), -1.0, 1.0))
     for idx, key in enumerate(THUMB_JOINT_KEYS):
         spec = ad.thumb_scales[key]
         raw[5 + idx] = float(np.clip((cfg.hand.thumb.rest_pose[idx] - spec.center) / spec.scale, -1.0, 1.0))

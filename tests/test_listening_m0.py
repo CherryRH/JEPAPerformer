@@ -212,3 +212,13 @@ def test_listening_reward_three_principles_and_retrigger_penalty() -> None:
         c4_x + 0.15, 0.40, env.key_x, 0.60, rest_norm, rest_norm, rest_norm, rw_cfg,
     )
     assert bd3.r_reach > 0.0
+
+
+def test_rest_normalized_action_decodes_exactly_to_physical_rest_pose() -> None:
+    from src.env import decode_normalized_action, get_rest_action, get_rest_normalized_action, load_env_config
+
+    cfg = load_env_config("configs/env/piano88_bio22_listening.yaml")
+    rest_phys = get_rest_action(cfg, default_wrist_x=0.0)
+    rest_norm = get_rest_normalized_action(cfg)
+    decoded = decode_normalized_action(rest_norm, cur_wrist_x=0.0, rest_action=rest_phys, cfg=cfg)
+    assert np.allclose(decoded, rest_phys, atol=1e-5), f"Mismatch: {decoded[:5]} vs {rest_phys[:5]}"
