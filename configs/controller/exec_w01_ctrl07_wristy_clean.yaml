@@ -1,0 +1,110 @@
+# Exp W01-CTRL-07: Clean-Sound 100% Corpus Refinement after fixing wrist_y/wrist_z bias in get_rest_normalized_action()
+# Warm-started from 5-finger W01-CTRL-06b; tests causal drop in black_fp and total Extra once l_effort
+# centers wrist_y at physical 0.0mm (white-key front apron) instead of +28.0mm (inside black-key bed).
+
+exp_name: "w01_ctrl07_wristy_clean"
+env_config_path: "configs/env/piano88_bio22_listening.yaml"
+wm_config_path: "configs/world_model/wm_token_listening.yaml"
+wm_checkpoint_path: "checkpoints/w01_wm01_listening/model.pt"
+init_checkpoint_path: "checkpoints/w01_ctrl06b_clean_polish/controller.pt"
+primitives_config_path: "configs/data/primitives_base.yaml"
+corpus_config_path: "configs/data/midi_corpus.yaml"
+corpus_mix_prob: 1.0
+eval_config_path: "configs/eval/primitives.yaml"
+song_eval_config_path: "configs/eval/songs.yaml"
+listening_reward_config_path: "configs/listening/reward_clean.yaml"
+stage_a_train_path: "data/stage_a_listening/train.npz"
+checkpoint_dir: "checkpoints/w01_ctrl07_wristy_clean"
+
+policy:
+  goal_dim: 7
+  d_model: 96
+  n_heads: 4
+  n_layers: 2
+  ffn_mult: 2
+  dropout: 0.0
+  use_gru: true
+  independent_finger_heads: true
+  history_warmup_steps: 4
+  use_pairwise_geom: true
+  geom_edge_dim: 6
+  use_heard_sound: true
+
+dyna:
+  seed: 42
+  rounds: 20
+  episodes_per_round: 24
+  episode_duration_sec: 6.5
+  workers: 8
+  replay_max_episodes: 160
+  stage_a_mix_episodes: 48
+  noise_std_start: 0.045
+  noise_std_end: 0.006
+  reset_wrist_jitter_m: 0.015
+  wm_epochs_per_round: 2
+  wm_batch_size: 256
+  wm_lr: 0.0002
+  wm_rollout_horizon: 8
+  wm_window_stride: 4
+  hindsight_epochs_per_round: 1
+  hindsight_lr: 0.00025
+  hindsight_horizon: 8
+  hindsight_min_note_dur_sec: 0.03
+  hindsight_filter_clean: true
+  hindsight_min_retrigger_gap_sec: 0.10
+  imag_epochs_per_round: 4
+  imag_batch_size: 256
+  imag_lr: 0.0004
+  imag_weight_decay: 0.0001
+  imag_horizon: 8
+  imag_window_stride: 4
+  grad_clip_norm: 1.0
+  ema_tau: 0.995
+  onset_lead_steps: 1
+  eval_every_rounds: 4
+  lr_min_ratio: 0.12
+  select_best_checkpoint: true
+  best_eval_song_weight: 1.0
+
+imag_loss:
+  use_acoustic_probes: true
+  target_press_depth: 0.85
+  w_hit: 1.5
+  w_wrong: 2.4
+  wrong_key_sum: true
+  w_onset_hit: 1.1
+  w_onset_false: 2.6
+  w_strike_vel: 2.5
+  w_wrist_align: 1.5
+  wrist_deadzone_dx: 0.33
+  wrist_dx_gain: 2.5
+  strike_vel_target_thresh: 0.05
+  strike_vel_smooth_beta: 0.05
+  w_collision: 1.2
+  min_tip_sep_m: 0.015
+  w_smooth: 2.6
+  w_abd_reg: 0.0
+  w_effort: 0.35
+  w_hold_vel: 0.0
+  wrong_barrier_thresh: 0.25
+  wrong_barrier_weight: 0.0
+  horizon_decay: 0.94
+
+critic:
+  enabled: true
+  distributional: true
+  use_heard_sound: true
+  num_bins: 51
+  vmin: -5.0
+  vmax: 5.0
+  warmup_rounds: 0
+  hidden_dim: 256
+  goal_embed_dim: 64
+  lr: 0.00035
+  gamma: 0.96
+  tau: 0.995
+  epochs_per_round: 2
+  w_policy_q: 0.90
+
+mpc:
+  enabled: false
