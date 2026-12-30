@@ -261,6 +261,8 @@ def _collect_worker_chunk(args: tuple[ExploreConfig, list[int], bool]) -> dict[s
     tip_pos_list: list[np.ndarray] = []
     forces_list: list[np.ndarray] = []
     strike_vel_list: list[np.ndarray] = []
+    onset_list: list[np.ndarray] = []
+    ringing_list: list[np.ndarray] = []
     mode_ids: list[int] = []
 
     for ep_seed in seeds:
@@ -276,6 +278,8 @@ def _collect_worker_chunk(args: tuple[ExploreConfig, list[int], bool]) -> dict[s
         ep_tips = np.zeros((cfg.episode_steps + 1, 5, 3), dtype=np.float32)
         ep_forces = np.zeros((cfg.episode_steps + 1, 5), dtype=np.float32)
         ep_svel = np.zeros((cfg.episode_steps + 1, env_cfg.keyboard.local_key_window), dtype=np.float32)
+        ep_onset = np.zeros((cfg.episode_steps + 1, env_cfg.keyboard.local_key_window), dtype=np.float32)
+        ep_ring = np.zeros((cfg.episode_steps + 1, env_cfg.keyboard.local_key_window), dtype=np.float32)
 
         ep_obs[0] = obs
         ep_tips[0] = env.get_tip_positions() - np.array([env.get_wrist_qpos()[0], 0.0, 0.0], dtype=np.float32)
@@ -288,13 +292,18 @@ def _collect_worker_chunk(args: tuple[ExploreConfig, list[int], bool]) -> dict[s
             wx = float(res.wrist_qpos[0])
             ep_tips[t + 1] = res.tip_positions - np.array([wx, 0.0, 0.0], dtype=np.float32)
             ep_forces[t + 1] = res.finger_forces
+            center_idx = int(np.argmin(np.abs(env.key_x - wx)))
+            for s in range(win):
+                ki = center_idx - half + s
+                if 0 <= ki < len(res.key_pressed):
+                    ep_ring[t + 1, s] = float(res.key_pressed[ki])
             if res.note_events:
-                center_idx = int(np.argmin(np.abs(env.key_x - wx)))
                 for ev in res.note_events:
                     if ev.type == "note_on":
                         slot = ev.key_index - (center_idx - half)
                         if 0 <= slot < win:
                             ep_svel[t + 1, slot] = max(ep_svel[t + 1, slot], float(ev.velocity))
+                            ep_onset[t + 1, slot] = 1.0
 
         mode_ids.append(mode_idx)
         obs_list.append(ep_obs)
@@ -302,6 +311,8 @@ def _collect_worker_chunk(args: tuple[ExploreConfig, list[int], bool]) -> dict[s
         tip_pos_list.append(ep_tips)
         forces_list.append(ep_forces)
         strike_vel_list.append(ep_svel)
+        onset_list.append(ep_onset)
+        ringing_list.append(ep_ring)
 
     return {
         "obs": np.stack(obs_list, axis=0),
@@ -309,6 +320,8 @@ def _collect_worker_chunk(args: tuple[ExploreConfig, list[int], bool]) -> dict[s
         "tip_pos_rel": np.stack(tip_pos_list, axis=0),
         "forces": np.stack(forces_list, axis=0),
         "local_strike_vel": np.stack(strike_vel_list, axis=0),
+        "local_onset": np.stack(onset_list, axis=0),
+        "local_ringing": np.stack(ringing_list, axis=0),
         "mode_ids": np.array(mode_ids, dtype=np.int32),
     }
 
@@ -340,6 +353,8 @@ def collect_exploration_dataset(
         "tip_pos_rel": np.concatenate([p["tip_pos_rel"] for p in parts], axis=0),
         "forces": np.concatenate([p["forces"] for p in parts], axis=0),
         "local_strike_vel": np.concatenate([p["local_strike_vel"] for p in parts], axis=0),
+        "local_onset": np.concatenate([p["local_onset"] for p in parts], axis=0),
+        "local_ringing": np.concatenate([p["local_ringing"] for p in parts], axis=0),
         "mode_ids": np.concatenate([p["mode_ids"] for p in parts], axis=0),
     }
 

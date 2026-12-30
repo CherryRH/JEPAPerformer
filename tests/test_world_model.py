@@ -19,6 +19,8 @@ def test_exploration_collector_shapes_and_strikes() -> None:
     assert ds["tip_pos_rel"].shape == (2, cfg.episode_steps + 1, 5, 3)
     assert ds["forces"].shape == (2, cfg.episode_steps + 1, 5)
     assert ds["local_strike_vel"].shape == (2, cfg.episode_steps + 1, 15)
+    assert ds["local_onset"].shape == (2, cfg.episode_steps + 1, 15)
+    assert ds["local_ringing"].shape == (2, cfg.episode_steps + 1, 15)
 
 
 def test_mlp_and_token_world_models_forward_backward_and_eval() -> None:
@@ -33,7 +35,11 @@ def test_mlp_and_token_world_models_forward_backward_and_eval() -> None:
 
     eval_cfg = load_wm_eval_config()
 
-    for cfg_path in ("configs/world_model/wm_mlp.yaml", "configs/world_model/wm_token_v4.yaml"):
+    for cfg_path in (
+        "configs/world_model/wm_mlp.yaml",
+        "configs/world_model/wm_token_v4.yaml",
+        "configs/world_model/wm_token_listening.yaml",
+    ):
         wm_cfg = load_world_model_config(cfg_path)
         model = build_world_model(
             wm_cfg.model,
@@ -51,12 +57,20 @@ def test_mlp_and_token_world_models_forward_backward_and_eval() -> None:
         tsv = torch.rand(bsz, horizon, 15)
         ttip = torch.randn(bsz, horizon, 5, 3)
         tf = torch.rand(bsz, horizon, 5)
+        ton = (tsv > 0.8).float()
+        trg = (td > 0.5).float()
 
-        loss, stats = compute_wm_loss(model, o0, of, ac, td, tkv, tsv, ttip, tf, wm_cfg.loss)
+        loss, stats = compute_wm_loss(
+            model, o0, of, ac, td, tkv, tsv, ttip, tf, wm_cfg.loss, true_onset=ton, true_ringing=trg
+        )
         assert torch.isfinite(loss)
         loss.backward()
         assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in model.encoder.parameters())
         assert "jepa" in stats and "strike_vel" in stats
+        if wm_cfg.model.predict_acoustic_events:
+            probes = model.predict_probes(model.encode(o0))
+            assert "local_onset_prob" in probes and "local_ringing_prob" in probes
+            assert (probes["local_onset_prob"] >= 0.0).all() and (probes["local_onset_prob"] <= 1.0).all()
 
         model.update_target_encoder(0.99)
 

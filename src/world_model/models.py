@@ -240,10 +240,12 @@ class FactorizedTokenJEPA(BaseEmbodiedWorldModel):
         )
         self.pred_norm = nn.LayerNorm(arch_cfg.d_token)
 
-        # Entity-aligned physical & proprioceptive probe heads
+        # Entity-aligned physical, proprioceptive, and optional acoustic event probe heads
         self.tip_pos_head = nn.Linear(arch_cfg.d_token, 3)
         self.force_head = nn.Linear(arch_cfg.d_token, 1)
         self.key_probe_head = nn.Linear(arch_cfg.d_token, 3)  # depth, key_vel, strike_vel
+        self.predict_acoustic_events = bool(arch_cfg.predict_acoustic_events)
+        self.acoustic_probe_head = nn.Linear(arch_cfg.d_token, 2) if self.predict_acoustic_events else None
 
     def encode(self, obs_norm: torch.Tensor) -> torch.Tensor:
         return self.encoder(obs_norm)
@@ -273,13 +275,20 @@ class FactorizedTokenJEPA(BaseEmbodiedWorldModel):
         forces = torch.sigmoid(self.force_head(z_fingers)).squeeze(-1)
         key_out = self.key_probe_head(z_keys)
 
-        return {
+        out = {
             "local_depths": torch.sigmoid(key_out[..., 0]),
             "local_key_vels": key_out[..., 1],
             "local_strike_vel": torch.sigmoid(key_out[..., 2]),
             "tip_pos_rel": tip_pos,
             "forces_norm": forces,
         }
+        if self.acoustic_probe_head is not None:
+            ac_out = self.acoustic_probe_head(z_keys)
+            out["local_onset_logits"] = ac_out[..., 0]
+            out["local_onset_prob"] = torch.sigmoid(ac_out[..., 0])
+            out["local_ringing_logits"] = ac_out[..., 1]
+            out["local_ringing_prob"] = torch.sigmoid(ac_out[..., 1])
+        return out
 
     def pool_latent(self, z: torch.Tensor) -> torch.Tensor:
         z_wrist = z[..., 0, :]

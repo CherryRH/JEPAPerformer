@@ -33,6 +33,8 @@ def compute_wm_loss(
     true_forces_norm: torch.Tensor,
     loss_cfg: WMLossConfig,
     h0_targets: dict[str, torch.Tensor] | None = None,
+    true_onset: torch.Tensor | None = None,
+    true_ringing: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute multi-step JEPA + SADL + physical/proprioceptive probe loss."""
     bsz, horizon, _ = act_seq.shape
@@ -92,6 +94,23 @@ def compute_wm_loss(
     f_err = F.smooth_l1_loss(probes["forces_norm"], true_forces_norm, reduction="none").mean(dim=-1)
     l_force = (f_err * h_weights.unsqueeze(0)).mean()
 
+    l_onset = torch.tensor(0.0, device=device)
+    if loss_cfg.w_onset > 0.0 and "local_onset_logits" in probes:
+        t_on = true_onset if true_onset is not None else strike_mask.float()
+        pos_w_on = torch.tensor(loss_cfg.onset_pos_weight, device=device, dtype=t_on.dtype)
+        on_err = F.binary_cross_entropy_with_logits(
+            probes["local_onset_logits"], t_on, pos_weight=pos_w_on, reduction="none"
+        ).mean(dim=-1)
+        l_onset = (on_err * h_weights.unsqueeze(0)).mean()
+
+    l_ring = torch.tensor(0.0, device=device)
+    if loss_cfg.w_ringing > 0.0 and true_ringing is not None and "local_ringing_logits" in probes:
+        pos_w_rg = torch.tensor(loss_cfg.ringing_pos_weight, device=device, dtype=true_ringing.dtype)
+        rg_err = F.binary_cross_entropy_with_logits(
+            probes["local_ringing_logits"], true_ringing, pos_weight=pos_w_rg, reduction="none"
+        ).mean(dim=-1)
+        l_ring = (rg_err * h_weights.unsqueeze(0)).mean()
+
     l_h0 = torch.tensor(0.0, device=device)
     if loss_cfg.w_probe_h0 > 0.0 and h0_targets is not None:
         p0 = model.predict_probes(z0)
@@ -107,6 +126,12 @@ def compute_wm_loss(
             + loss_cfg.w_tip_pos * l_tip0
             + loss_cfg.w_force * l_f0
         )
+        if loss_cfg.w_ringing > 0.0 and "local_ringing" in h0_targets and "local_ringing_logits" in p0:
+            pos_w_rg0 = torch.tensor(loss_cfg.ringing_pos_weight, device=device, dtype=d0.dtype)
+            l_rg0 = F.binary_cross_entropy_with_logits(
+                p0["local_ringing_logits"], h0_targets["local_ringing"], pos_weight=pos_w_rg0
+            )
+            l_h0 = l_h0 + loss_cfg.w_ringing * l_rg0
 
     total = (
         loss_cfg.w_jepa * l_jepa
@@ -117,6 +142,8 @@ def compute_wm_loss(
         + loss_cfg.w_strike_vel * l_svel
         + loss_cfg.w_tip_pos * l_tip
         + loss_cfg.w_force * l_force
+        + loss_cfg.w_onset * l_onset
+        + loss_cfg.w_ringing * l_ring
         + loss_cfg.w_probe_h0 * l_h0
     )
 
@@ -130,6 +157,8 @@ def compute_wm_loss(
         "strike_vel": float(l_svel.item()),
         "tip_pos": float(l_tip.item()),
         "force": float(l_force.item()),
+        "onset": float(l_onset.item()),
+        "ringing": float(l_ring.item()),
         "h0_anchor": float(l_h0.item()),
     }
     return total, stats
