@@ -1,13 +1,19 @@
-# 3D Workbench server configuration for live random keyboard primitive inference
+# 3D Workbench server configuration for live complete-song & random-primitive embodied inference
 
-env_config_path: "configs/env/piano88_bio22.yaml"
+env_config_path: "configs/env/piano88_bio22_listening.yaml"
 primitives_config_path: "configs/data/primitives_base.yaml"
-controller_config_path: "configs/controller/exec_baseline.yaml"
-controller_checkpoint_path: "checkpoints/w53_baseline_white88/controller.pt"
+corpus_config_path: "configs/data/midi_corpus.yaml"
+song_eval_config_path: "configs/eval/songs.yaml"
+listening_reward_config_path: "configs/listening/reward_base.yaml"
+controller_config_path: "configs/controller/exec_w01_ctrl04c_corpus100.yaml"
+controller_checkpoint_path: "checkpoints/w01_ctrl04c_corpus100/controller.pt"
 checkpoints_root: "checkpoints"
 web_dist_dir: "web/dist"
 
 runtime:
+  default_source: "song"
+  default_song_id: "czerny_op599_015"
+  song_max_duration_sec: 30.0
   default_category: "mixed_random"
   episode_duration_sec: 7.5
   base_seed: 30000

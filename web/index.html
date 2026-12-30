@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>JEPA Performer · 具身键盘实时原语工作台</title>
+    <title>JEPA Performer · 具身键盘实时演奏工作台</title>
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
@@ -13,7 +13,7 @@
           <div class="brand-mark">JP</div>
           <div class="brand-text">
             <span class="brand-title">JEPA Performer</span>
-            <span class="brand-sub">具身灵巧手世界模型 · 实时随机原语推理工作台</span>
+            <span class="brand-sub">以听为核心具身世界模型 · 完整曲目 & 原语实时工作台</span>
           </div>
         </div>
 
@@ -46,7 +46,7 @@
 
             <div class="hud-top-left">
               <div class="hud-pill" id="hud-spec">MuJoCo · 50 Hz · obs 166D · act 22D · bio22</div>
-              <div class="hud-pill accent" id="hud-clock">0.00 s · mixed_random</div>
+              <div class="hud-pill accent" id="hud-clock">0.00 s · 准备就绪</div>
             </div>
 
             <div class="hud-top-right">
@@ -58,7 +58,7 @@
 
             <div class="hud-bottom-keys">
               <div class="hotkey-hint">
-                <b>Space</b> 播放/暂停 · <b>N</b> 生成新随机原语 · <b>R</b> 重播当前 · 左键旋转 / 滚轮缩放 3D 视口
+                <b>Space</b> 播放/暂停 · <b>N</b> 换一首/新原语 · <b>R</b> 重播当前 · 左键旋转 / 滚轮缩放 3D 视口
               </div>
             </div>
           </div>
@@ -67,24 +67,34 @@
             <div class="transport-bar">
               <div class="transport-left">
                 <button id="btn-play" class="btn primary">▶ 开始推理</button>
-                <button id="btn-resample" class="btn">🎲 新随机原语</button>
+                <button id="btn-resample" class="btn">🎲 换一首</button>
                 <button id="btn-reset" class="btn">↺ 重播</button>
 
+                <div class="segmented" id="source-segmented" title="切换留出完整曲目或随机原语">
+                  <button class="seg-btn active" data-source="song">完整曲目</button>
+                  <button class="seg-btn" data-source="primitive">随机原语</button>
+                </div>
+
                 <div class="segmented" id="mode-segmented">
-                  <button class="seg-btn active" data-mode="controller">具身控制器</button>
+                  <button class="seg-btn active" data-mode="controller">具身控制</button>
                   <button class="seg-btn" data-mode="idle">静止观察</button>
                 </div>
               </div>
 
               <div class="transport-right">
-                <label class="inline-field">
+                <label class="inline-field" id="song-picker-wrap">
+                  <span>未见曲目</span>
+                  <select id="song-select"></select>
+                </label>
+
+                <label class="inline-field hidden" id="category-picker-wrap">
                   <span>原语类型</span>
                   <select id="category-select"></select>
                 </label>
 
-                <label class="check-field" title="当前原语播完后自动采样全新未见原语">
+                <label class="check-field" title="当前播完后自动切换下一首/新原语">
                   <input id="auto-resample-toggle" type="checkbox" checked />
-                  <span>连续换新原语</span>
+                  <span>连续换曲</span>
                 </label>
               </div>
             </div>
@@ -99,8 +109,8 @@
           <div class="tab-pane active">
             <div class="panel-card">
               <div class="panel-head">
-                <h3>实时原语泛化指标</h3>
-                <span class="tag" id="episode-tag">无固定曲目 · 随机原语</span>
+                <h3>实时演奏指标</h3>
+                <span class="tag" id="episode-tag">未见完整曲目</span>
               </div>
               <div class="metric-grid">
                 <div class="metric-box highlight">
@@ -132,7 +142,29 @@
 
             <div class="panel-card">
               <div class="panel-head">
-                <h3>五指接触力遥测</h3>
+                <h3>听觉闭环 · 目标声 vs 实听声</h3>
+                <span class="tag" id="listen-cum-tag">ΣR 0.00</span>
+              </div>
+              <div class="acoustic-compare">
+                <div class="acoustic-row">
+                  <span class="ac-label">目标</span>
+                  <div id="target-sound-chips" class="sound-chips"><span class="chip muted">休止</span></div>
+                </div>
+                <div class="acoustic-row">
+                  <span class="ac-label">实听</span>
+                  <div id="heard-sound-chips" class="sound-chips"><span class="chip muted">静音</span></div>
+                </div>
+              </div>
+              <div class="reward-pills">
+                <span class="rw-pill" id="rw-sound">R_sound 0.00</span>
+                <span class="rw-pill" id="rw-reach">F_reach 0.00</span>
+                <span class="rw-pill" id="rw-bio">R_bio 0.00</span>
+              </div>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-head">
+                <h3>五指接触力 & 分工占比</h3>
                 <span class="tag">真实 MuJoCo 接触</span>
               </div>
               <div id="telemetry-bars" class="telemetry-list"></div>

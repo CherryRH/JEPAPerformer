@@ -10,6 +10,16 @@ const CATEGORY_LABELS = {
   leaps_transitions: "大跳与换把衔接",
 };
 
+const COLLECTION_LABELS = {
+  hanon: "哈农 (Hanon)",
+  beyer_101: "拜厄 Op.101 (Beyer)",
+  czerny_599: "车尔尼 Op.599",
+  czerny_849: "车尔尼 Op.849",
+  czerny_299: "车尔尼 Op.299",
+  sonatina: "小奏鸣曲",
+  asap: "ASAP 古典名曲",
+};
+
 const FINGER_LABELS = ["Thumb 拇指", "Index 食指", "Middle 中指", "Ring 无名指", "Pinky 小指"];
 
 const synth = new GrandPianoSynth();
@@ -23,7 +33,10 @@ const elAudioLabel = document.getElementById("audio-label");
 const elVolume = document.getElementById("volume-slider");
 const elReverb = document.getElementById("reverb-toggle");
 const elCkptSelect = document.getElementById("checkpoint-select");
+const elSongSelect = document.getElementById("song-select");
+const elSongWrap = document.getElementById("song-picker-wrap");
 const elCatSelect = document.getElementById("category-select");
+const elCatWrap = document.getElementById("category-picker-wrap");
 const elAutoResample = document.getElementById("auto-resample-toggle");
 const elBtnPlay = document.getElementById("btn-play");
 const elBtnResample = document.getElementById("btn-resample");
@@ -34,6 +47,13 @@ const elEpisodeTag = document.getElementById("episode-tag");
 const elTelemetry = document.getElementById("telemetry-bars");
 const elEventLog = document.getElementById("event-log");
 
+const elTargetChips = document.getElementById("target-sound-chips");
+const elHeardChips = document.getElementById("heard-sound-chips");
+const elListenCum = document.getElementById("listen-cum-tag");
+const elRwSound = document.getElementById("rw-sound");
+const elRwReach = document.getElementById("rw-reach");
+const elRwBio = document.getElementById("rw-bio");
+
 const elMF1 = document.getElementById("m-f1");
 const elMOnsets = document.getElementById("m-onsets");
 const elMExtra = document.getElementById("m-extra");
@@ -43,6 +63,7 @@ const elMLatency = document.getElementById("m-latency");
 
 let ws = null;
 let isRunning = false;
+let currentSource = "song";
 let currentEpisode = null;
 const eventLogs = [];
 
@@ -52,22 +73,103 @@ function initTelemetryBars() {
       <div class="tele-row">
         <span class="tele-name">${label}</span>
         <div class="tele-bar-bg"><div class="tele-bar-fill" id="tele-fill-${idx}" style="width:0%"></div></div>
+        <span class="tele-share" id="tele-share-${idx}">0%</span>
         <span class="tele-val" id="tele-val-${idx}">0.00 N</span>
       </div>
     `
   ).join("");
 }
 
-function updateTelemetry(forces) {
+function updateTelemetry(forces, fingerShares) {
   if (!forces) return;
   for (let i = 0; i < 5; i++) {
     const f = Number(forces[i] || 0);
     const pct = Math.min(100, (f / 3.0) * 100);
     const fill = document.getElementById(`tele-fill-${i}`);
     const val = document.getElementById(`tele-val-${i}`);
+    const sh = document.getElementById(`tele-share-${i}`);
     if (fill) fill.style.width = `${pct.toFixed(1)}%`;
     if (val) val.textContent = `${f.toFixed(2)} N`;
+    if (sh && fingerShares) {
+      sh.textContent = `${Math.round(Number(fingerShares[i] || 0) * 100)}%`;
+    }
   }
+}
+
+function updateListeningHUD(targetNotes, heardNotes, reward) {
+  if (elTargetChips) {
+    if (!targetNotes || targetNotes.length === 0) {
+      elTargetChips.innerHTML = `<span class="chip muted">休止</span>`;
+    } else {
+      elTargetChips.innerHTML = targetNotes
+        .map(
+          (n) =>
+            `<span class="chip ${n.matched_now ? "hit" : "target"}">${n.name}</span>`
+        )
+        .join("");
+    }
+  }
+  if (elHeardChips) {
+    if (!heardNotes || heardNotes.length === 0) {
+      elHeardChips.innerHTML = `<span class="chip muted">静音</span>`;
+    } else {
+      elHeardChips.innerHTML = heardNotes
+        .map(
+          (n) =>
+            `<span class="chip ${n.on_target ? "hit" : "extra"}">${n.name}</span>`
+        )
+        .join("");
+    }
+  }
+  if (reward) {
+    const fmt = (v) => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2));
+    if (elListenCum) elListenCum.textContent = `ΣR ${fmt(Number(reward.cum_total || 0))}`;
+    if (elRwSound) {
+      const rs = Number(reward.r_sound || 0);
+      elRwSound.textContent = `R_sound ${fmt(rs)}`;
+      elRwSound.className = `rw-pill ${rs > 0.01 ? "pos" : rs < -0.01 ? "neg" : ""}`;
+    }
+    if (elRwReach) elRwReach.textContent = `F_reach ${fmt(Number(reward.f_reach || 0))}`;
+    if (elRwBio) elRwBio.textContent = `R_bio ${fmt(Number(reward.r_bio || 0))}`;
+  }
+}
+
+function populateSongSelect(songs, activeSongId) {
+  if (!songs || songs.length === 0) {
+    elSongSelect.innerHTML = `<option value="">未加载曲库</option>`;
+    return;
+  }
+  const featured = songs.filter((s) => s.featured);
+  const byCol = new Map();
+  for (const s of songs.filter((x) => !x.featured)) {
+    const k = s.collection || "other";
+    if (!byCol.has(k)) byCol.set(k, []);
+    byCol.get(k).push(s);
+  }
+  const optHtml = (s) =>
+    `<option value="${s.id}">${s.composer ? s.composer + " · " : ""}${s.title} (${s.rh_notes}音)</option>`;
+  let html = "";
+  if (featured.length > 0) {
+    html += `<optgroup label="★ 评测精选 (${featured.length})">${featured.map(optHtml).join("")}</optgroup>`;
+  }
+  for (const [col, list] of byCol.entries()) {
+    const lbl = COLLECTION_LABELS[col] || col;
+    html += `<optgroup label="${lbl} (${list.length})">${list.map(optHtml).join("")}</optgroup>`;
+  }
+  elSongSelect.innerHTML = html;
+  if (activeSongId) {
+    elSongSelect.value = activeSongId;
+  }
+}
+
+function updateSourceUI(source) {
+  currentSource = source === "song" ? "song" : "primitive";
+  document.querySelectorAll("#source-segmented .seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.source === currentSource);
+  });
+  elSongWrap.classList.toggle("hidden", currentSource !== "song");
+  elCatWrap.classList.toggle("hidden", currentSource === "song");
+  elBtnResample.textContent = currentSource === "song" ? "🎲 换一首" : "🎲 新随机原语";
 }
 
 function dynMark(vel) {
@@ -87,7 +189,7 @@ function pushEventLog(ev) {
        <span>${velStr}</span>
      </div>`
   );
-  if (eventLogs.length > 26) eventLogs.pop();
+  if (eventLogs.length > 22) eventLogs.pop();
   elEventLog.innerHTML = eventLogs.join("");
 }
 
@@ -100,7 +202,14 @@ function applyEpisode(ep) {
   if (!ep) return;
   currentEpisode = ep;
   pianoRoll.setPiece(ep);
-  elEpisodeTag.textContent = `${CATEGORY_LABELS[ep.category] || ep.category} · seed ${ep.seed}`;
+  if (ep.source === "song") {
+    updateSourceUI("song");
+    if (ep.song_id) elSongSelect.value = ep.song_id;
+    elEpisodeTag.textContent = ep.title || ep.song_id || ep.category;
+  } else {
+    updateSourceUI("primitive");
+    elEpisodeTag.textContent = `${CATEGORY_LABELS[ep.category] || ep.category} · seed ${ep.seed}`;
+  }
 }
 
 function sendWS(payload) {
@@ -114,12 +223,12 @@ function connectWS() {
   ws = new WebSocket(`${proto}://${location.host}/ws`);
 
   ws.onopen = () => {
-    elConnBadge.className = "status-badge online";
+    elConnBadge.className = "status-badge connected";
     elConnText.textContent = "已连接";
   };
 
   ws.onclose = () => {
-    elConnBadge.className = "status-badge offline";
+    elConnBadge.className = "status-badge disconnected";
     elConnText.textContent = "重连中...";
     setRunningUI(false);
     setTimeout(connectWS, 1500);
@@ -138,6 +247,9 @@ function connectWS() {
         .map((c) => `<option value="${c}">${CATEGORY_LABELS[c] || c}</option>`)
         .join("");
       elCatSelect.value = msg.category || "mixed_random";
+
+      populateSongSelect(msg.songs || [], msg.song_id || "");
+      updateSourceUI(msg.source || "primitive");
 
       const ckpts = msg.checkpoints || [];
       if (ckpts.length > 0) {
@@ -161,6 +273,7 @@ function connectWS() {
       applyEpisode(msg.episode);
       if (msg.frame) viewport.updateFrame(msg.frame);
       pianoRoll.resetTrail();
+      updateListeningHUD([], [], { total: 0, r_sound: 0, f_reach: 0, r_bio: 0, cum_total: 0 });
       return;
     }
 
@@ -171,10 +284,11 @@ function connectWS() {
       }
       viewport.updateFrame(msg);
       pianoRoll.update(msg);
-      updateTelemetry(msg.finger_forces);
+      updateTelemetry(msg.finger_forces, msg.finger_shares);
+      updateListeningHUD(msg.target_notes_now, msg.heard_notes_now, msg.listening_reward);
 
-      const catName = currentEpisode ? currentEpisode.category : "";
-      elHudClock.textContent = `${Number(msg.time || 0).toFixed(2)} s · ${catName}`;
+      const label = currentEpisode ? currentEpisode.title || currentEpisode.category : "";
+      elHudClock.textContent = `${Number(msg.time || 0).toFixed(2)} s · ${label}`;
 
       const m = msg.metrics;
       if (m) {
@@ -219,6 +333,26 @@ elBtnResample.addEventListener("click", () => {
 elBtnReset.addEventListener("click", () => {
   synth.allNotesOff();
   sendWS({ cmd: "reset" });
+});
+
+document.querySelectorAll("#source-segmented .seg-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    synth.allNotesOff();
+    const src = btn.dataset.source;
+    updateSourceUI(src);
+    sendWS({
+      cmd: "set_source",
+      source: src,
+      song_id: elSongSelect.value,
+      category: elCatSelect.value,
+    });
+  });
+});
+
+elSongSelect.addEventListener("change", () => {
+  if (!elSongSelect.value) return;
+  synth.allNotesOff();
+  sendWS({ cmd: "set_song", song_id: elSongSelect.value });
 });
 
 elCatSelect.addEventListener("change", () => {
