@@ -164,10 +164,15 @@ class LiveControllerRunner:
             if self.policy.use_pairwise_geom
             else None
         )
+        hs_t = (
+            torch.from_numpy(self.env.encode_heard_sound()).unsqueeze(0)
+            if self.policy.use_heard_sound
+            else None
+        )
         if self.planner is not None and self.planner.cfg.enabled:
             act_t, self.hidden = self.planner.plan_step(z, gt, self.hidden, tx_n, self.prev_act)
         else:
-            act_t, self.hidden = self.policy.forward_with_state(z, gt, self.hidden, tip_x_norm=tx_n)
+            act_t, self.hidden = self.policy.forward_with_state(z, gt, self.hidden, tip_x_norm=tx_n, heard_sound=hs_t)
         self.prev_act = act_t
         raw_act = act_t.squeeze(0).numpy()
         self.last_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
