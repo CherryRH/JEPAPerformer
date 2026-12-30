@@ -1,0 +1,19 @@
+# Read-only Stage B Generalization Evaluation Suite (keyboard motor primitives)
+
+env_config_path: "configs/env/piano88_bio22.yaml"
+primitives_config_path: "configs/data/primitives_base.yaml"
+
+eval:
+  categories:
+    - "velocity_gradients"
+    - "duration_articulation"
+    - "chords_polyphony"
+    - "leaps_transitions"
+    - "mixed_random"
+  episodes_per_category: 4
+  base_seed: 20260
+  episode_duration_sec: 6.5
+  wrist_jitter_mm: 15.0
+  onset_tol_sec: 0.050
+  offset_tol_sec: 0.080
+  overlap_threshold_mm: 12.0

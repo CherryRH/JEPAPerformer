@@ -1,65 +1,58 @@
-# JEPA Performer
+# JEPAPerformer
 
-轻量级 **MuJoCo 88 键音乐会钢琴仿真 + 自监督 JEPA 世界模型 + 无专家具身演奏** 研究项目，内置 3D Web 可视化工作台与实时物理触发钢琴音频合成。
+以**具身灵巧手世界模型**为核心的 MuJoCo 88 键音乐会钢琴动作执行研究项目。系统将**演奏意图规划（Tier 1）**与**具身动作实施（Tier 2）**解耦，当前聚焦 Tier 2：让 22-DoF 灵巧手在不绑定固定曲目的前提下，具备物理理解力、自身运动学理解力与连续动作衔接能力。
 
-- 当前架构与张量契约：[docs/JEPA_ARCHITECTURE.md](docs/JEPA_ARCHITECTURE.md)
-- 工程规范与常用命令：[AGENTS.md](AGENTS.md)
-- 历史演进归档：[docs/HISTORY.md](docs/HISTORY.md)
+- 工程铁律与工作流：[AGENTS.md](AGENTS.md)
+- 当前活跃周报：[docs/weekly/2026-W53.md](docs/weekly/2026-W53.md)
 
-## 当前实现概览
+## 实现方法
 
-1. **88 键全尺寸 MuJoCo 钢琴（A0–C8）+ 可插拔灵巧右手**
-   - **`bio22`（默认）**：22-DoF 仿生右手（腕部 5-DoF + 拇指 5-DoF + 其余四指各 3-DoF 含独立外展），`136D` 平移等变观测、`22D` 归一化动作，预留 `shadow22` 插槽；
-   - **`legacy16`（兼容基线）**：16-DoF 简易右手（腕部 4-DoF + 拇/小指外展 2-DoF + 五指屈伸 10-DoF），`77D` 观测。
-2. **程序化训练课程 + 留出评测曲库**
-   - 训练曲库（[curriculum.py](jepa_performer/instruments/piano_88key/curriculum.py)）：12 大小调程序化生成连奏、分解和弦、柱式和弦、琶音，训练过程零评测曲泄露；
-   - 评测曲库（[hanon.py](jepa_performer/instruments/piano_88key/hanon.py)）：14 首固定评测曲（Hanon No.1–20 + 黑键移调与和弦/旋律混合曲），输出 `218D` 手心等变乐谱特征。
-3. **INTACT-Zero 模型与三种可选骨干（[intact_zero_88.py](jepa_performer/jepa/intact_zero_88.py)）**
-   - 自监督 `SADL + Roll-JEPA + 物理探针 + 逆动力学`，配合 Hindsight 意图对齐与可微潜空间想象（自动检测 `CUDA / Intel XPU / CPU` + 多进程 MuJoCo 采样）；
-   - `--arch` 支持三种并行骨干：`mlp`（残差 MLP）、`token`（Token Cross-Attention 编码与意图头）、`token_v2`（当前默认检查点：在 `token` 基础上使用分指隔离动作头与指尖防撞间距约束）。
-   - 另保留 `legacy16` PPO 兼容基线（[pretrain_88.py](jepa_performer/jepa/pretrain_88.py) + [train_rl_88.py](jepa_performer/jepa/train_rl_88.py)）。
-4. **统一评测模块与 3D Web 工作台**
-   - [benchmark.py](jepa_performer/jepa/benchmark.py) 通过 `@register_suite` 统一集成 `eval`（多扰动严格指标 + 误触分类）、`diag`（世界模型与逆动力学诊断）和 `biomech`（指尖间距、挤压率、交叉率、闲置指速度、侧摆幅值）；
-   - FastAPI + WebSocket 实时同步 MuJoCo 至 Three.js 60fps 3D 视口 + Web Audio 合成（[run_workbench.py](run_workbench.py)）。
+1. **双层解耦契约（Tier 1 → Tier 2）**：演奏意图层仅输出连续物理事件流 `KeyStrokeCommand`（目标键位、击键力度、起音时间、保持时值），经 `encode_goal_horizon()` 投影至手心平移等变坐标系下的固定前瞻窗口 `GoalHorizon (8, 7)`，完全不依赖固定曲目或静态乐谱。
+2. **88 键物理仿真与本体观测（`src/env/`）**：在完整 88 键音乐会钢琴与 `bio22` 22-DoF 仿生右手（腕部 5-DoF + 拇指 5-DoF + 四指 12-DoF）中，实时输出 `166D` 平移等变 Markov 状态（关节/指尖位姿与接触力 + 手腕中心局部 15 键键深、键角速度与黑白键几何），并以琴键越过触发深度时的峰值角速度标定连续物理力度。
+3. **Stage A — 无乐谱实体解耦世界模型（`src/world_model/`）**：通过纯随机与结构化物理探索采集交互轨迹，构建 `FactorizedTokenJEPA`，将隐状态显式拆分为自身本体（`wrist + 5 shared fingers`）与局部乐器接触场（`15 local keys`）共 21 个实体 Token；联合多步开环 Roll-JEPA、`SADL` 防坍缩与物理探针（键深、击键速度、指尖 3D 位姿、接触力）学习物理与自身动力学。
+4. **Stage B — 潜空间想象与分指执行控制（`src/controller/`）**：在世界模型之上构建 `GoalConditionedTokenController`（6D 指尖-目标几何交叉注意力 + 逐肢体 GRU 时序记忆 + 5 指完全独立动作头），在程序化键盘原语（力度梯度、宽时值、和弦复调、大跳换把、随机混合）上通过 Dyna 闭环交互、可微多步潜空间想象、真实物理 Hindsight 锚定与防误触屏障进行端到端优化，并在只读 `eval/` 套件与 3D 实时工作台上验收。
 
-## 快速开始
-
-```powershell
-# 1. 安装依赖（Windows PowerShell 5.1 使用 .venv 与 npm.cmd）
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-cd web; npm.cmd install; npm.cmd run build; cd ..
-
-# 2. 运行单元测试
-.\.venv\Scripts\pytest.exe -v tests/
-
-# 3. 训练（可选 --arch mlp | token | token_v2）
-.\.venv\Scripts\python.exe -m jepa_performer.jepa.intact_zero_88 --arch token_v2 --rounds 16 --workers 8 --onset-lead-steps 1
-
-# 4. 统一评测与横向对比
-.\.venv\Scripts\python.exe -m jepa_performer.jepa.benchmark --tag my_run --suites eval,diag,biomech
-.\.venv\Scripts\python.exe -m jepa_performer.jepa.benchmark --compare e3 e4a e4b
-
-# 5. 启动 3D Web 工作台
-.\.venv\Scripts\python.exe run_workbench.py --host 127.0.0.1 --port 8000
-```
-
-## 项目结构
+## 仓库路由
 
 ```text
 JEPAPerformer/
-├── AGENTS.md                        # 工程边界、环境命令与实验纪律
-├── docs/
-│   ├── JEPA_ARCHITECTURE.md         # 当前实现架构与张量契约
-│   ├── HISTORY.md                   # 历史演进归档
-│   └── research/                    # 独立研究笔记归档
-├── jepa_performer/
-│   ├── core/                        # 乐器抽象 BaseInstrumentEnv 与录制器
-│   ├── instruments/
-│   │   ├── registry.py              # 乐器注册表
-│   │   └── piano_88key/             # 88 键钢琴 MJCF、bio22/legacy16 手部、课程、评测曲库
-│   ├── jepa/                        # intact_zero_88、losses、benchmark、eval_88、diagnose_88
-│   └── server/app.py                # FastAPI + WebSocket 工作台服务
-├── web/                             # Three.js 3D 视口 + Web Audio 钢琴合成器
-├── tests/                           # 物理可达性、模型前向/反向、指标与服务端测试
-└── run_workbench.py                 # 工作台启动入口
+├── AGENTS.md                 # 工程规范、零魔法数字红线与交付自检
+├── configs/                  # 唯一参数配置源（env / data / world_model / controller / eval / workbench）
+├── src/
+│   ├── contracts/            # Tier 1 / Tier 2 解耦契约（KeyStrokeCommand / GoalHorizon）
+│   ├── env/                  # 88 键 MuJoCo 钢琴 + bio22 22-DoF 灵巧手仿真
+│   ├── data/                 # 无乐谱物理探索采样器 & 键盘动作原语生成器
+│   ├── world_model/          # Stage A 具身 JEPA 世界模型（MLP / 实体解耦 Token）
+│   ├── controller/           # Stage B Goal-Conditioned 分指控制器、Critic 与 Latent MPC
+│   └── workbench/            # FastAPI + WebSocket 3D 实时随机原语推理工作台服务端
+├── eval/                     # 只读泛化评测套件（world_model_eval / primitive_eval）
+├── tests/                    # 契约、物理回归、世界模型、控制器与工作台单元测试
+├── web/                      # Three.js 3D 可视化前端
+└── docs/weekly/              # 活跃周报与 archive/ 历史周报归档
 ```
+
+## 常用命令（Windows PowerShell 5.1）
+
+```powershell
+# 运行单元测试与物理回归测试
+.\.venv\Scripts\pytest.exe -v tests/
+
+# 采集 Stage A 无乐谱物理探索数据
+.\.venv\Scripts\python.exe -m src.data.exploration --config configs/data/explore_base.yaml
+
+# 训练并自动在只读 eval/world_model_eval.py 上评测世界模型
+.\.venv\Scripts\python.exe -m src.world_model.train --config configs/world_model/wm_token_v4.yaml
+
+# 训练 Stage B 通用键盘执行控制器（冷启 / 基线精修）
+.\.venv\Scripts\python.exe -m src.controller.train --config configs/controller/exec_coldstart.yaml
+.\.venv\Scripts\python.exe -m src.controller.train --config configs/controller/exec_baseline.yaml
+
+# 启动 3D 实时随机原语推理工作台（http://127.0.0.1:8000）
+.\.venv\Scripts\python.exe -m src.workbench.app --config configs/workbench/default.yaml
+```
+
+## 核心接口契约
+
+- **输入（Tier 1 → Tier 2）**：`list[KeyStrokeCommand]`，经 `encode_goal_horizon()` 投影为手心平移等变 `(max_events, 7)` 连续前瞻张量。
+- **物理环境（`src/env/`）**：88 键 + `bio22` 22-DoF 仿生右手，`166D` 平移等变 Markov 观测、`22D` 归一化动作，内置击键峰值角速度物理力度传感与 `snapshot()/restore()`。
+- **具身世界模型（`src/world_model/`）**：`BaseEmbodiedWorldModel` 统一接口，实体解耦自身本体与局部接触场，支持多步开环推演与物理/本体探针解码。

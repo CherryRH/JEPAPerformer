@@ -1,0 +1,31 @@
+# High-contrast, wide-dynamic-range keyboard motor primitive generator (zero locked songs)
+
+env_config_path: "configs/env/piano88_bio22.yaml"
+
+episode:
+  lead_in_sec: 0.40
+  tail_sec: 0.40
+  duration_sec: 6.50
+  midi_range: [48, 84]
+  white_keys_only: true
+
+category_weights:
+  velocity_gradients: 0.25
+  duration_articulation: 0.25
+  chords_polyphony: 0.20
+  leaps_transitions: 0.15
+  mixed_random: 0.15
+
+params:
+  velocity_min: 0.20
+  velocity_max: 0.96
+  staccato_dur_range: [0.05, 0.09]
+  legato_dur_range: [0.80, 1.50]
+  default_dur_range: [0.16, 0.34]
+  ioi_range: [0.24, 0.44]
+  local_span_semitones: 7
+  leap_semitones_range: [7, 15]
+  chord_size_range: [2, 3]
+  chord_max_span_semitones: 9
+  stagger_offset_range: [0.18, 0.34]
+  stagger_prob: 0.50

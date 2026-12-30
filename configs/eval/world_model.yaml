@@ -1,0 +1,20 @@
+# Read-only Stage A Embodied World Model evaluation suite configuration
+
+env_config_path: "configs/env/piano88_bio22.yaml"
+eval_dataset_path: "data/stage_a_explore/eval.npz"
+
+rollout:
+  horizons: [1, 5, 10, 20]
+  max_horizon: 20
+  window_stride: 10
+  contact_depth_threshold: 0.05
+  strike_vel_threshold: 0.05
+  batch_size: 256
+
+discriminability:
+  # Controlled physics probes: hover vs contact, press vs release, octave translation equivariance
+  test_midi: 64
+  test_finger: 2
+  white_wy_norm: -0.48
+  octave_pair_midis: [48, 72]
+  target_mid_depth: 0.40

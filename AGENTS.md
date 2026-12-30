@@ -1,64 +1,33 @@
-# AGENTS.md — JEPAPerformer 工程规范
+# AGENTS.md
 
-本文件明确当前代码边界、本机运行命令与实验纪律。
+## 1. 上下文加载协议（先读再动）
+开始任何任务前，仅按需读取以下入口，禁止扫描 `docs/weekly/archive/`：
+1. `README.md`（掌握全局结构与当前主线）
+2. 当前活跃的 `docs/weekly/YYYY-Wxx.md`（了解本周目标、实验历程、关键证据、已知死胡同）
+3. 本次待修改目录同级的 `README.md` 与对应 `configs/` 文件
 
-## 1. 代码边界
+## 2. 状态与历史严格分离（核心铁律）
+- **代码与所有 `README.md` 只描述“当前是什么”**：采用覆盖式更新。严禁在代码注释、docstring 或 `README.md` 中写入日期、版本演进、“以前是 X 现在改为 Y”、“本次修复了 Z”等历时性内容。
+- **模块同级 `README.md` 规范**：不超过 40 行，仅保留三段：① 模块职责（1-2 句）② 核心输入/输出契约 ③ 入口文件说明。修改接口或文件结构时必须同步覆盖更新。
+- **根目录 `README.md` 规范**：定位为项目路由，不超过 100 行，严格维持现有章节骨架，只做小量精准替换。
+- **演进记录只进两处**：代码级变更进 Git Commit；研究假设、实验结论、**被证伪的方案（Dead Ends）**追加进本周 `docs/weekly/YYYY-Wxx.md`。
 
-- **主线实现**：88 键钢琴 + `bio22`（22-DoF）+ `PianoINTACTZero88`
-  - `jepa_performer/instruments/piano_88key/`
-    - `hands.py`：手部后端（`bio22` 默认，`legacy16` 兼容，`shadow22` 预留槽位）
-    - `scene_builder.py`：88 键全尺寸 MuJoCo MJCF 场景构建
-    - `env.py`：50Hz 物理环境（`bio22` 观测 `136D` / 动作 `22D`）
-    - `hanon.py`：14 首固定评测曲、`218D` 乐谱特征、`PerformanceTracker88` 指标与误触分类器
-    - `curriculum.py`：100% 程序化 12 调钢琴技法课程（训练零评测曲泄露）
-  - `jepa_performer/jepa/`
-    - `intact_zero_88.py`：主线模型（`--arch mlp | token | token_v2`）与并行 Dyna 训练循环
-    - `losses.py`：SADL 防坍缩损失与 `effective_rank`（SVD 在 CPU 上执行以兼容 XPU）
-    - `benchmark.py`：统一可拓展评测入口（`eval`、`diag`、`biomech` 套件与 `--compare`）
-    - `eval_88.py`：多扰动严格评测（默认 `--trials 5 --wrist-jitter-mm 15 --seed 42`）
-    - `diagnose_88.py`：世界模型误差、误触分类、执行器时延、坐标失配、逆动力学与意图分布诊断
-  - `jepa_performer/server/app.py` + `web/`：React + Three.js 3D 可视化工作台（默认加载 `checkpoints/piano_88key_jepa_rl.pt`）
-- **兼容基线（单独报告，勿与主线混用）**：
-  - `jepa_performer/jepa/pretrain_88.py`、`train_rl_88.py`、`model.py`：早期 `legacy16`（16-DoF）PPO 与通用模块。
+## 3. 防硬编码与反刷分红线（Research Integrity）
+- **零魔法数字**：`src/` 中严禁硬编码任何超参数、阈值、经验系数或数据路径。所有可变参数必须定义在 `configs/` 中，并通过显式配置对象传入。
+- **评估区保护**：`eval/` 目录视为只读。严禁为提升指标而修改评估逻辑、数据过滤规则或指标计算方式；如确需改动，必须先向用户申请并单独提交。
+- **架构与调参解耦**：禁止在架构改进任务中夹带超参数微调。若实验效果不及预期，必须如实报告原因并提出架构层假设，**严禁通过塞入针对特定数据集的经验公式来拉高分数**。
+- **实验报告必须诚实**：汇报指标提升时，必须同时标明所用的 config 文件名、Baseline 对比数据以及是否存在退化的指标或边界情况。
 
-## 2. 本机环境与常用命令（Windows PowerShell 5.1）
+## 4. Git 与主线工作流
+- **单周单主线分支**：`main` 仅保留可复现的稳定基线。新主线必须切出 `exp/wXX-short-name` 分支，禁止直接在 `main` 上做探索性提交。
+- **语义化原子提交**：每次逻辑完整的改动立即提交，Commit 前缀强制使用：
+  - `feat:` 新架构/新模块 | `exp:` 验证性实验代码 | `tune:` 仅改 `configs/` 调参
+  - `refactor:` 重构（不改变数学语义） | `fix:` 修复 Bug | `docs:` 文档与周报更新
+- **Issue 驱动修复**：若仓库启用 `gh` CLI，解决完对应 GitHub Issue 后在 commit 或 PR 中关联 `Closes #id`，不要在仓库内创建新的 `review_*.md` 静态文件。
 
-- 始终使用 `.\.venv\Scripts\python.exe` 与 `.\.venv\Scripts\pytest.exe`。
-- 本机搭载 Intel Arc B390 GPU，训练脚本自动检测 `cuda -> xpu -> cpu`。
-- PowerShell 5.1 下前端构建必须使用 `npm.cmd`（不要用 `npm`）。
-- PowerShell 5.1 禁止使用 bash 的 `&&` / `||`，改用 `;` 并检查 `$LASTEXITCODE`。
-
-```powershell
-# 单元测试（改动 env / hands / hanon / intact_zero_88 / benchmark 后必跑）
-.\.venv\Scripts\pytest.exe -v tests/
-
-# 训练（可选 --arch mlp | token | token_v2）
-.\.venv\Scripts\python.exe -m jepa_performer.jepa.intact_zero_88 --arch token_v2 --rounds 16 --workers 8 --onset-lead-steps 1
-
-# 统一评测与横向对比
-.\.venv\Scripts\python.exe -m jepa_performer.jepa.benchmark --tag run_name --suites eval,diag,biomech
-.\.venv\Scripts\python.exe -m jepa_performer.jepa.benchmark --compare e3 e4a e4b
-
-# 启动 3D 工作台 / 构建前端
-.\.venv\Scripts\python.exe run_workbench.py --host 127.0.0.1 --port 8000
-cd web; npm.cmd run build
-```
-
-## 3. 实验与评测纪律
-
-1. **单变量对照**：每次只改一个核心机制；覆盖默认报告前使用 `benchmark.py --tag <name>` 独立归档。
-2. **多维度综合评估**：不要仅凭单次标称 `Frame F1` 下结论，应同时对照：
-   - 5-trial（`±15 mm` 扰动）`Frame F1 (mean ± std)`、`Onset F1 @50ms`、`Note+Offset F1`、`Uninterrupted Hold`
-   - 误触分解（`retrigger` / `timing` / `neighbor` / `release_tail` / `other`）
-   - 生物力学与手部形态（`min_tip_sep`、`overlap<12mm`、`crossing`、`idle_vel`、`abd_rms`、`wrist_mm_per_note`）
-3. **路线分开报告**：`bio22`（程序化课程 + INTACT-Zero）与 `legacy16`（PPO）分开统计。
-4. **物理回归保护**：改动 `hands.py` 或 `scene_builder.py` 后，必须通过 `test_bio22_all_five_fingers_reach_and_release_white_and_black_keys`。
-
-## 4. 文档职责分工
-
-| 文档 | 职责 |
-| :--- | :--- |
-| `AGENTS.md` | 工程边界、环境命令与实验纪律 |
-| `docs/JEPA_ARCHITECTURE.md` | 当前生效实现、张量契约、骨干变体与评测体系 |
-| `docs/HISTORY.md` | 历史阶段与消融结果归档 |
-| `docs/research/` | 独立研究笔记（不作为代码命名依据） |
+## 5. 任务结束自检（Definition of Done）
+每次交付前静默核对：
+- [ ] `src/` 中是否引入了未进 `configs/` 的硬编码数值？
+- [ ] 修改过的模块同级 `README.md` 是否与当前代码一致且未超行？
+- [ ] 是否在代码或 `README` 中残留了“修改历史”类废话？
+- [ ] 本次实验的前因后果或死胡同是否已用精炼的语言记入本周周报？

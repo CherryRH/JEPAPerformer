@@ -2,527 +2,283 @@ import { GrandPianoSynth } from "./audio/pianoSynth.js";
 import { PianoRollView } from "./components/pianoRoll.js";
 import { MujocoViewport } from "./scene/mujocoViewport.js";
 
-const FINGER_META = [
-  { idx: 0, note: "C4", finger: "拇指 Thumb", key: "A" },
-  { idx: 1, note: "D4", finger: "食指 Index", key: "S" },
-  { idx: 2, note: "E4", finger: "中指 Middle", key: "D" },
-  { idx: 3, note: "F4", finger: "无名指 Ring", key: "F" },
-  { idx: 4, note: "G4", finger: "小指 Pinky", key: "G" },
-];
+const CATEGORY_LABELS = {
+  mixed_random: "随机混合 (Mixed)",
+  velocity_gradients: "力度梯度 (pp–ff)",
+  duration_articulation: "时值控制 (断奏–连奏)",
+  chords_polyphony: "和弦与错落复调",
+  leaps_transitions: "大跳与换把衔接",
+};
 
-const KEY_TO_INDEX = { a: 0, s: 1, d: 2, f: 3, g: 4 };
+const FINGER_LABELS = ["Thumb 拇指", "Index 食指", "Middle 中指", "Ring 无名指", "Pinky 小指"];
 
-class WorkbenchApp {
-  constructor() {
-    this.ws = null;
-    this.synth = new GrandPianoSynth();
-    this.spec = null;
-    this.repertoire = [];
-    this.currentPiece = null;
-    this.isRunning = false;
-    this.mode = "demo";
-    this.isRecording = false;
-    this.manualKeys = [false, false, false, false, false];
+const synth = new GrandPianoSynth();
+const viewport = new MujocoViewport(document.getElementById("viewport-mount"));
+const pianoRoll = new PianoRollView(document.getElementById("piano-roll-canvas"));
 
-    this.viewport = new MujocoViewport(document.getElementById("viewport-mount"), {
-      onKeyClick: (activeIdx, down) => this._handlePointerKey(activeIdx, down),
-    });
-    this.pianoRoll = new PianoRollView(document.getElementById("piano-roll-canvas"));
+const elConnBadge = document.getElementById("conn-badge");
+const elConnText = document.getElementById("conn-text");
+const elAudioBtn = document.getElementById("audio-toggle-btn");
+const elAudioLabel = document.getElementById("audio-label");
+const elVolume = document.getElementById("volume-slider");
+const elReverb = document.getElementById("reverb-toggle");
+const elCkptSelect = document.getElementById("checkpoint-select");
+const elCatSelect = document.getElementById("category-select");
+const elAutoResample = document.getElementById("auto-resample-toggle");
+const elBtnPlay = document.getElementById("btn-play");
+const elBtnResample = document.getElementById("btn-resample");
+const elBtnReset = document.getElementById("btn-reset");
+const elHudSpec = document.getElementById("hud-spec");
+const elHudClock = document.getElementById("hud-clock");
+const elEpisodeTag = document.getElementById("episode-tag");
+const elTelemetry = document.getElementById("telemetry-bars");
+const elEventLog = document.getElementById("event-log");
 
-    this._buildQuickKeys();
-    this._buildTelemetryBars();
-    this._bindUI();
-    this._bindKeyboard();
-    this._connectWS();
-    this._refreshTrajectories();
-  }
+const elMF1 = document.getElementById("m-f1");
+const elMOnsets = document.getElementById("m-onsets");
+const elMExtra = document.getElementById("m-extra");
+const elMVelMae = document.getElementById("m-vel-mae");
+const elMTipSep = document.getElementById("m-tip-sep");
+const elMLatency = document.getElementById("m-latency");
 
-  _buildQuickKeys() {
-    const container = document.getElementById("quick-key-strip");
-    container.innerHTML = "";
-    this.quickKeyEls = FINGER_META.map((m) => {
-      const btn = document.createElement("button");
-      btn.className = "qkey";
-      btn.innerHTML = `<span class="qk-note">${m.note}</span><span class="qk-meta">${m.finger.split(" ")[0]} [${m.key}]</span>`;
-      btn.addEventListener("pointerdown", (e) => {
-        e.preventDefault();
-        this._unlockAudioOnGesture();
-        this._setManualKey(m.idx, true);
-      });
-      btn.addEventListener("pointerup", () => this._setManualKey(m.idx, false));
-      btn.addEventListener("pointerleave", () => {
-        if (this.manualKeys[m.idx]) this._setManualKey(m.idx, false);
-      });
-      container.appendChild(btn);
-      return btn;
-    });
-  }
+let ws = null;
+let isRunning = false;
+let currentEpisode = null;
+const eventLogs = [];
 
-  _buildTelemetryBars() {
-    const container = document.getElementById("telemetry-bars");
-    container.innerHTML = "";
-    this.telEls = FINGER_META.map((m) => {
-      const row = document.createElement("div");
-      row.className = "tel-row";
-      row.innerHTML = `
-        <div class="tel-top">
-          <span class="tel-name">${m.note} · ${m.finger}</span>
-          <span class="tel-sub" id="tel-val-${m.idx}">深度 0% · 0.00 N</span>
-        </div>
-        <div class="tel-track">
-          <div class="tel-fill" id="tel-fill-${m.idx}"></div>
-          <div class="tel-threshold" title="发声触发深度 56%"></div>
-        </div>
-      `;
-      container.appendChild(row);
-      return {
-        val: row.querySelector(`#tel-val-${m.idx}`),
-        fill: row.querySelector(`#tel-fill-${m.idx}`),
-      };
-    });
-  }
+function initTelemetryBars() {
+  elTelemetry.innerHTML = FINGER_LABELS.map(
+    (label, idx) => `
+      <div class="tele-row">
+        <span class="tele-name">${label}</span>
+        <div class="tele-bar-bg"><div class="tele-bar-fill" id="tele-fill-${idx}" style="width:0%"></div></div>
+        <span class="tele-val" id="tele-val-${idx}">0.00 N</span>
+      </div>
+    `
+  ).join("");
+}
 
-  _bindUI() {
-    // Top navigation tabs
-    document.querySelectorAll(".nav-tab").forEach((tab) => {
-      tab.addEventListener("click", () => {
-        document.querySelectorAll(".nav-tab").forEach((t) => t.classList.remove("active"));
-        document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
-        tab.classList.add("active");
-        const target = tab.dataset.tab;
-        document.querySelector(`.tab-pane[data-pane="${target}"]`)?.classList.add("active");
-        if (target === "dataset") this._refreshTrajectories();
-        if (target === "jepa") this._refreshJepaStatus();
-      });
-    });
-
-    // Audio toggle & volume & reverb
-    const audioBtn = document.getElementById("audio-toggle-btn");
-    audioBtn.addEventListener("click", () => {
-      this.synth.setEnabled(!this.synth.enabled);
-      this._updateAudioBadge();
-    });
-
-    document.getElementById("volume-slider").addEventListener("input", (e) => {
-      this.synth.setVolume(Number(e.target.value) / 100);
-    });
-
-    document.getElementById("reverb-toggle").addEventListener("change", (e) => {
-      this.synth.setReverb(e.target.checked);
-    });
-
-    // Camera presets
-    document.querySelectorAll(".cam-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll(".cam-btn").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        this.viewport.setCameraPreset(btn.dataset.cam);
-      });
-    });
-
-    // Transport controls
-    document.getElementById("btn-play").addEventListener("click", () => {
-      this._unlockAudioOnGesture();
-      this._send({ cmd: this.isRunning ? "pause" : "play" });
-    });
-
-    document.getElementById("btn-reset").addEventListener("click", () => {
-      this.synth.allNotesOff();
-      this.pianoRoll.resetTrail();
-      this._send({ cmd: "reset" });
-    });
-
-    // Mode switch
-    document.querySelectorAll("#mode-segmented .seg-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        this._unlockAudioOnGesture();
-        this._send({ cmd: "set_mode", mode: btn.dataset.mode });
-      });
-    });
-
-    // Piece selector
-    document.getElementById("piece-select").addEventListener("change", (e) => {
-      this._unlockAudioOnGesture();
-      this._send({ cmd: "select_piece", piece_id: e.target.value });
-    });
-
-    // BPM slider
-    const bpmSlider = document.getElementById("bpm-slider");
-    bpmSlider.addEventListener("input", (e) => {
-      document.getElementById("bpm-val").textContent = e.target.value;
-    });
-    bpmSlider.addEventListener("change", (e) => {
-      this._send({ cmd: "set_bpm", bpm: Number(e.target.value) });
-    });
-
-    // Loop toggle
-    document.getElementById("loop-toggle").addEventListener("change", (e) => {
-      this._send({ cmd: "set_loop", loop: e.target.checked });
-    });
-
-    // Instrument selector
-    document.getElementById("instrument-select").addEventListener("change", (e) => {
-      this._send({ cmd: "select_instrument", instrument_id: e.target.value });
-    });
-
-    // Trajectory recorder
-    document.getElementById("btn-record").addEventListener("click", () => {
-      this._send({ cmd: this.isRecording ? "record_stop" : "record_start" });
-    });
-
-    document.getElementById("btn-refresh-traj").addEventListener("click", () => {
-      this._refreshTrajectories();
-    });
-
-    document.getElementById("btn-refresh-jepa")?.addEventListener("click", () => {
-      this._refreshJepaStatus();
-    });
-  }
-
-  _bindKeyboard() {
-    window.addEventListener("keydown", (e) => {
-      if (e.repeat || e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
-      const k = e.key.toLowerCase();
-      if (k in KEY_TO_INDEX) {
-        e.preventDefault();
-        this._unlockAudioOnGesture();
-        this._setManualKey(KEY_TO_INDEX[k], true);
-      } else if (e.code === "Space") {
-        e.preventDefault();
-        this._unlockAudioOnGesture();
-        this._send({ cmd: this.isRunning ? "pause" : "play" });
-      } else if (k === "r") {
-        e.preventDefault();
-        this.synth.allNotesOff();
-        this.pianoRoll.resetTrail();
-        this._send({ cmd: "reset" });
-      }
-    });
-
-    window.addEventListener("keyup", (e) => {
-      const k = e.key.toLowerCase();
-      if (k in KEY_TO_INDEX) {
-        this._setManualKey(KEY_TO_INDEX[k], false);
-      }
-    });
-  }
-
-  _handlePointerKey(activeIdx, down) {
-    if (this.spec && this.spec.id === "piano_25key") {
-      if (down && activeIdx >= 0) {
-        this._unlockAudioOnGesture();
-        const midi = 48 + activeIdx;
-        if (this.mode !== "manual") this._send({ cmd: "set_mode", mode: "manual" });
-        this._send({ cmd: "manual_midi", midi, velocity: 0.82 });
-      } else if (!down) {
-        this._send({ cmd: "manual_midi", midi: null, velocity: 0.8 });
-      }
-      return;
-    }
-    if (down && activeIdx >= 0) {
-      this._unlockAudioOnGesture();
-      this._setManualKey(activeIdx, true);
-    } else if (!down) {
-      if (this.manualKeys.some(Boolean)) {
-        this.manualKeys = [false, false, false, false, false];
-        this._send({ cmd: "manual_keys", pressed: this.manualKeys, velocity: 0.8 });
-      }
-    }
-  }
-
-  _setManualKey(idx, isDown) {
-    if (this.mode !== "manual" && isDown) {
-      this._send({ cmd: "set_mode", mode: "manual" });
-    }
-    this.manualKeys[idx] = isDown;
-    this._send({ cmd: "manual_keys", pressed: this.manualKeys, velocity: 0.82 });
-  }
-
-  _unlockAudioOnGesture() {
-    if (!this.synth.enabled) {
-      this.synth.setEnabled(true);
-      this._updateAudioBadge();
-    }
-  }
-
-  _updateAudioBadge() {
-    const btn = document.getElementById("audio-toggle-btn");
-    const lbl = document.getElementById("audio-label");
-    if (this.synth.enabled) {
-      btn.classList.remove("audio-off");
-      btn.classList.add("audio-on");
-      lbl.textContent = "音频已开启";
-    } else {
-      btn.classList.remove("audio-on");
-      btn.classList.add("audio-off");
-      lbl.textContent = "点击开启音频";
-    }
-  }
-
-  _connectWS() {
-    const proto = window.location.protocol === "https:" ? "wss" : "ws";
-    const url = `${proto}://${window.location.host}/ws/sim`;
-    this._setConnStatus("connecting", "连接中");
-
-    this.ws = new WebSocket(url);
-    this.ws.onopen = () => {
-      this._setConnStatus("connected", "MuJoCo 已连接");
-    };
-    this.ws.onclose = () => {
-      this._setConnStatus("disconnected", "已断开 · 重连中");
-      setTimeout(() => this._connectWS(), 1800);
-    };
-    this.ws.onmessage = (ev) => {
-      const msg = JSON.parse(ev.data);
-      if (msg.type === "init") {
-        this._handleInit(msg);
-      } else if (msg.type === "piece_changed") {
-        this._applyPiece(msg.piece);
-        this._handleFrame(msg.frame);
-      } else if (msg.type === "recording_saved") {
-        this._handleRecordingSaved(msg.result);
-        this._handleFrame(msg.frame);
-      } else if (msg.type === "frame") {
-        this._handleFrame(msg);
-      }
-    };
-  }
-
-  _send(payload) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(payload));
-    }
-  }
-
-  _setConnStatus(cls, text) {
-    const badge = document.getElementById("conn-badge");
-    badge.className = `status-badge ${cls}`;
-    document.getElementById("conn-text").textContent = text;
-  }
-
-  _handleInit(msg) {
-    this.spec = msg.spec;
-    this.repertoire = msg.repertoire || [];
-
-    // Populate instrument selector
-    const instSel = document.getElementById("instrument-select");
-    instSel.innerHTML = "";
-    for (const inst of msg.instruments || []) {
-      const opt = document.createElement("option");
-      opt.value = inst.id;
-      opt.textContent = inst.name;
-      if (inst.id === this.spec.id) opt.selected = true;
-      instSel.appendChild(opt);
-    }
-
-    // Populate piece selector
-    const pieceSel = document.getElementById("piece-select");
-    pieceSel.innerHTML = "";
-    for (const p of this.repertoire) {
-      const opt = document.createElement("option");
-      opt.value = p.id;
-      opt.textContent = p.title;
-      pieceSel.appendChild(opt);
-    }
-
-    document.getElementById("hud-spec").textContent =
-      `MuJoCo · ${this.spec.control_hz} Hz · obs ${this.spec.obs_dim}D · act ${this.spec.act_dim}D`;
-
-    this.viewport.loadScene(msg.scene, this.spec);
-    this._applyPiece(msg.piece);
-    this._handleFrame(msg.frame);
-    this._refreshJepaStatus();
-
-    const stripWrap = document.querySelector(".hud-bottom-keys");
-    if (stripWrap) {
-      stripWrap.style.display = this.spec.id === "piano_5key" ? "flex" : "none";
-    }
-  }
-
-  _applyPiece(piece) {
-    if (!piece) return;
-    this.currentPiece = piece;
-    document.getElementById("piece-select").value = piece.id;
-    document.getElementById("bpm-slider").value = Math.round(piece.bpm);
-    document.getElementById("bpm-val").textContent = Math.round(piece.bpm);
-    document.getElementById("piece-subtitle-tag").textContent = piece.subtitle || piece.title;
-    this.pianoRoll.setPiece(piece);
-  }
-
-  _handleFrame(frame) {
-    if (!frame) return;
-
-    this.isRunning = Boolean(frame.running);
-    this.mode = frame.mode || "demo";
-    this.isRecording = Boolean(frame.recording);
-
-    // Update 3D scene & piano roll
-    this.viewport.updateFrame(frame);
-    this.pianoRoll.update(frame);
-
-    // Process physics-driven audio events
-    for (const ev of frame.note_events || []) {
-      if (ev.type === "note_on") {
-        this.synth.noteOn(ev.midi, ev.velocity);
-        this._appendEventLog(ev);
-      } else if (ev.type === "note_off") {
-        this.synth.noteOff(ev.midi);
-        this._appendEventLog(ev);
-      } else if (ev.type === "all_notes_off") {
-        this.synth.allNotesOff();
-      }
-    }
-
-    // HUD & transport state
-    document.getElementById("hud-clock").textContent =
-      `${frame.time.toFixed(2)} s · Beat ${frame.beat.toFixed(1)}`;
-
-    const playBtn = document.getElementById("btn-play");
-    playBtn.textContent = this.isRunning ? "⏸ 暂停" : "▶ 演奏";
-
-    document.querySelectorAll("#mode-segmented .seg-btn").forEach((b) => {
-      b.classList.toggle("active", b.dataset.mode === this.mode);
-    });
-
-    const jepaBtn = document.getElementById("btn-mode-jepa");
-    if (jepaBtn) {
-      jepaBtn.disabled = !frame.jepa_loaded;
-      jepaBtn.title = frame.jepa_loaded
-        ? `INTACT 免搜索实时推理 (${(frame.jepa_latency_ms || 0).toFixed(2)} ms)`
-        : "尚未检测到训练好的 checkpoints/piano_jepa_latest.pt";
-    }
-
-    // Recording indicator
-    const recBtn = document.getElementById("btn-record");
-    const recLbl = document.getElementById("record-label");
-    recBtn.classList.toggle("recording", this.isRecording);
-    recLbl.textContent = this.isRecording ? `停止 (${frame.recorded_steps})` : "录制轨迹";
-
-    const recBox = document.getElementById("record-status-box");
-    if (this.isRecording) {
-      recBox.textContent = `● 正在录制 · 已采样 ${frame.recorded_steps} 帧 (50Hz)`;
-    }
-
-    // Quick keys highlight
-    const pressed = frame.active_pressed || [];
-    const target = frame.target_active || [];
-    this.quickKeyEls.forEach((el, i) => {
-      el.classList.toggle("pressed", Boolean(pressed[i]));
-      el.classList.toggle("target", Boolean(target[i]) && !pressed[i]);
-    });
-
-    // Telemetry bars
-    const depths = frame.active_depths || [];
-    const forces = frame.finger_forces || [];
-    const isMulti = this.spec && this.spec.id !== "piano_5key";
-    this.telEls.forEach((el, i) => {
-      const forceN = forces[i] || 0;
-      const pct = isMulti ? Math.min(100, Math.round((forceN / 6.0) * 100)) : Math.round((depths[i] || 0) * 100);
-      el.fill.style.width = `${pct}%`;
-      el.val.textContent = isMulti
-        ? `接触力 ${forceN.toFixed(2)} N`
-        : `深度 ${pct}% · ${forceN.toFixed(2)} N`;
-    });
-
-    // Metrics
-    if (frame.metrics) {
-      const m = frame.metrics;
-      document.getElementById("m-f1").textContent = m.frame_f1.toFixed(3);
-      document.getElementById("m-onsets").textContent = `${m.matched_onsets} / ${m.total_notes}`;
-      document.getElementById("m-err").textContent = `${m.mean_onset_err_ms.toFixed(1)} ms`;
-      document.getElementById("m-extra").textContent = String(m.extra_onsets);
-    }
-  }
-
-  _appendEventLog(ev) {
-    const log = document.getElementById("event-log");
-    const line = document.createElement("div");
-    line.className = `ev-line ${ev.type === "note_on" ? "on" : "off"}`;
-    const tag = ev.type === "note_on" ? `ON  vel=${Math.round(ev.velocity * 100)}%` : "OFF";
-    line.innerHTML = `<span class="ev-note">${ev.name}</span><span>${tag}</span><span>${ev.time.toFixed(2)}s</span>`;
-    log.prepend(line);
-    while (log.children.length > 40) {
-      log.removeChild(log.lastChild);
-    }
-  }
-
-  _handleRecordingSaved(res) {
-    const recBox = document.getElementById("record-status-box");
-    if (res && res.saved) {
-      recBox.textContent = `已保存 ${res.filename} (${res.steps} 帧)`;
-      this._refreshTrajectories();
-    } else {
-      recBox.textContent = "未采到有效帧（请先点击演奏再录制）";
-    }
-  }
-
-  async _refreshTrajectories() {
-    try {
-      const resp = await fetch("/api/trajectories");
-      const data = await resp.json();
-      const list = document.getElementById("trajectory-list");
-      const items = data.trajectories || [];
-      if (items.length === 0) {
-        list.innerHTML = `<div class="panel-desc">暂无已保存轨迹。运行演奏时点击「录制轨迹」即可生成。</div>`;
-        return;
-      }
-      list.innerHTML = items
-        .map(
-          (it) => `
-          <div class="traj-item">
-            <div class="traj-name">${it.filename}</div>
-            <div class="traj-meta">${it.steps} 帧 · obs ${it.obs_dim}D · act ${it.act_dim}D · ${it.size_kb} KB</div>
-          </div>`
-        )
-        .join("");
-    } catch {
-      // Ignore transient fetch errors during startup
-    }
-  }
-
-  async _refreshJepaStatus() {
-    try {
-      const instId = this.spec ? this.spec.id : "piano_5key";
-      const resp = await fetch(`/api/jepa/status?instrument_id=${encodeURIComponent(instId)}`);
-      const data = await resp.json();
-      const banner = document.getElementById("jepa-status-banner");
-      const paramsEl = document.getElementById("jepa-params");
-      const latEl = document.getElementById("jepa-latency");
-      const zsEl = document.getElementById("jepa-zs-f1");
-      const erankEl = document.getElementById("jepa-erank");
-      const tableEl = document.getElementById("jepa-eval-table");
-
-      if (!data.checkpoint_exists) {
-        banner.textContent = "尚未训练 · 请先运行 collect + train 脚本";
-        return;
-      }
-
-      const hist = data.history;
-      const ev = data.eval_report;
-      banner.textContent = `● 已加载权重 ${data.checkpoint_path}${hist ? ` (${hist.epochs} epochs, ${hist.device})` : ""}`;
-
-      if (hist) {
-        paramsEl.textContent = `${(hist.n_params / 1e6).toFixed(2)}M`;
-        const last = hist.history?.[hist.history.length - 1];
-        erankEl.textContent = last ? `${last.erank.toFixed(1)}` : "--";
-      }
-      if (ev) {
-        latEl.textContent = `${ev.mean_latency_ms.toFixed(2)} ms`;
-        zsEl.textContent = `${ev.zero_shot_f1.toFixed(3)}`;
-        tableEl.innerHTML = (ev.pieces || [])
-          .map(
-            (p) => `
-            <div class="traj-item">
-              <div class="traj-name">${p.title} <span class="tag">${p.split === "in-domain" ? "域内" : "零样本"}</span></div>
-              <div class="traj-meta">F1 ${p.frame_f1.toFixed(3)} · 命中 ${p.matched_onsets}/${p.total_notes} · 误触 ${p.extra_onsets} · 误差 ${p.mean_onset_err_ms}ms</div>
-            </div>`
-          )
-          .join("");
-      }
-    } catch {
-      // Ignore transient errors
-    }
+function updateTelemetry(forces) {
+  if (!forces) return;
+  for (let i = 0; i < 5; i++) {
+    const f = Number(forces[i] || 0);
+    const pct = Math.min(100, (f / 3.0) * 100);
+    const fill = document.getElementById(`tele-fill-${i}`);
+    const val = document.getElementById(`tele-val-${i}`);
+    if (fill) fill.style.width = `${pct.toFixed(1)}%`;
+    if (val) val.textContent = `${f.toFixed(2)} N`;
   }
 }
 
-new WorkbenchApp();
+function dynMark(vel) {
+  if (vel < 0.35) return "pp";
+  if (vel < 0.55) return "mp";
+  if (vel < 0.78) return "mf";
+  return "ff";
+}
+
+function pushEventLog(ev) {
+  const tag = ev.type === "note_on" ? "ON " : "OFF";
+  const velStr = ev.type === "note_on" ? `${dynMark(ev.velocity)} (${ev.velocity.toFixed(2)} · ${ev.raw_peak_vel} rad/s)` : "release";
+  eventLogs.unshift(
+    `<div class="log-item ${ev.type === "note_on" ? "on" : "off"}">
+       <span>${ev.time.toFixed(2)}s</span>
+       <b>${tag} ${ev.name}</b>
+       <span>${velStr}</span>
+     </div>`
+  );
+  if (eventLogs.length > 26) eventLogs.pop();
+  elEventLog.innerHTML = eventLogs.join("");
+}
+
+function setRunningUI(running) {
+  isRunning = running;
+  elBtnPlay.textContent = running ? "⏸ 暂停推理" : "▶ 开始推理";
+}
+
+function applyEpisode(ep) {
+  if (!ep) return;
+  currentEpisode = ep;
+  pianoRoll.setPiece(ep);
+  elEpisodeTag.textContent = `${CATEGORY_LABELS[ep.category] || ep.category} · seed ${ep.seed}`;
+}
+
+function sendWS(payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function connectWS() {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  ws = new WebSocket(`${proto}://${location.host}/ws`);
+
+  ws.onopen = () => {
+    elConnBadge.className = "status-badge online";
+    elConnText.textContent = "已连接";
+  };
+
+  ws.onclose = () => {
+    elConnBadge.className = "status-badge offline";
+    elConnText.textContent = "重连中...";
+    setRunningUI(false);
+    setTimeout(connectWS, 1500);
+  };
+
+  ws.onmessage = (event) => {
+    const msg = JSON.parse(event.data);
+
+    if (msg.type === "init") {
+      const s = msg.spec;
+      elHudSpec.textContent = `MuJoCo · ${s.control_hz} Hz · obs ${s.obs_dim}D · act ${s.act_dim}D · bio22`;
+      viewport.loadScene(msg.scene, s);
+      viewport.setCameraPreset("pianist");
+
+      elCatSelect.innerHTML = (msg.categories || [])
+        .map((c) => `<option value="${c}">${CATEGORY_LABELS[c] || c}</option>`)
+        .join("");
+      elCatSelect.value = msg.category || "mixed_random";
+
+      const ckpts = msg.checkpoints || [];
+      if (ckpts.length > 0) {
+        elCkptSelect.innerHTML = ckpts
+          .map((c) => `<option value="${c.path}">${c.name}</option>`)
+          .join("");
+        if (msg.active_checkpoint && msg.active_checkpoint.path) {
+          elCkptSelect.value = msg.active_checkpoint.path;
+        }
+      } else {
+        elCkptSelect.innerHTML = `<option value="">未找到控制器检查点</option>`;
+      }
+
+      elAutoResample.checked = Boolean(msg.auto_resample);
+      setRunningUI(Boolean(msg.running));
+      applyEpisode(msg.episode);
+      return;
+    }
+
+    if (msg.type === "episode") {
+      applyEpisode(msg.episode);
+      if (msg.frame) viewport.updateFrame(msg.frame);
+      pianoRoll.resetTrail();
+      return;
+    }
+
+    if (msg.type === "frame") {
+      if (msg.resampled && msg.episode) {
+        applyEpisode(msg.episode);
+        pianoRoll.resetTrail();
+      }
+      viewport.updateFrame(msg);
+      pianoRoll.update(msg);
+      updateTelemetry(msg.finger_forces);
+
+      const catName = currentEpisode ? currentEpisode.category : "";
+      elHudClock.textContent = `${Number(msg.time || 0).toFixed(2)} s · ${catName}`;
+
+      const m = msg.metrics;
+      if (m) {
+        elMF1.textContent = Number(m.frame_f1 || 0).toFixed(3);
+        elMOnsets.textContent = `${m.matched_onsets} / ${m.total_onsets}`;
+        elMExtra.textContent = String(m.extra_onsets);
+        elMVelMae.textContent = Number(m.vel_mae || 0).toFixed(3);
+        elMTipSep.textContent = `${Number(m.min_tip_sep_mm || 0).toFixed(1)} mm`;
+        elMLatency.textContent = `${Number(m.latency_ms || 0).toFixed(1)} ms`;
+      }
+
+      for (const ev of msg.note_events || []) {
+        pushEventLog(ev);
+        if (ev.type === "note_on") {
+          synth.noteOn(ev.midi, ev.velocity);
+        } else if (ev.type === "note_off") {
+          synth.noteOff(ev.midi);
+        }
+      }
+    }
+  };
+}
+
+// UI Bindings
+elBtnPlay.addEventListener("click", () => {
+  if (!synth.enabled) {
+    synth.setEnabled(true);
+    elAudioBtn.classList.remove("audio-off");
+    elAudioBtn.classList.add("audio-on");
+    elAudioLabel.textContent = "音频已开启";
+  }
+  const next = !isRunning;
+  setRunningUI(next);
+  sendWS({ cmd: next ? "play" : "pause" });
+});
+
+elBtnResample.addEventListener("click", () => {
+  synth.allNotesOff();
+  sendWS({ cmd: "resample", category: elCatSelect.value });
+});
+
+elBtnReset.addEventListener("click", () => {
+  synth.allNotesOff();
+  sendWS({ cmd: "reset" });
+});
+
+elCatSelect.addEventListener("change", () => {
+  synth.allNotesOff();
+  sendWS({ cmd: "set_category", category: elCatSelect.value });
+});
+
+elAutoResample.addEventListener("change", () => {
+  sendWS({ cmd: "set_auto_resample", value: elAutoResample.checked });
+});
+
+elCkptSelect.addEventListener("change", () => {
+  if (elCkptSelect.value) {
+    sendWS({ cmd: "set_checkpoint", path: elCkptSelect.value });
+  }
+});
+
+document.querySelectorAll("#mode-segmented .seg-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#mode-segmented .seg-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    sendWS({ cmd: "set_mode", mode: btn.dataset.mode });
+  });
+});
+
+document.querySelectorAll(".cam-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".cam-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    viewport.setCameraPreset(btn.dataset.cam);
+  });
+});
+
+elAudioBtn.addEventListener("click", () => {
+  const enable = !synth.enabled;
+  synth.setEnabled(enable);
+  elAudioBtn.classList.toggle("audio-on", enable);
+  elAudioBtn.classList.toggle("audio-off", !enable);
+  elAudioLabel.textContent = enable ? "音频已开启" : "音频已静音";
+});
+
+elVolume.addEventListener("input", () => {
+  synth.setVolume(Number(elVolume.value) / 100);
+});
+
+elReverb.addEventListener("change", () => {
+  synth.setReverb(elReverb.checked);
+});
+
+window.addEventListener("keydown", (e) => {
+  if (e.target && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
+  if (e.code === "Space") {
+    e.preventDefault();
+    elBtnPlay.click();
+  } else if (e.code === "KeyN") {
+    elBtnResample.click();
+  } else if (e.code === "KeyR") {
+    elBtnReset.click();
+  }
+});
+
+initTelemetryBars();
+connectWS();

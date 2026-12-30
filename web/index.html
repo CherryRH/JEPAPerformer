@@ -3,34 +3,27 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>JEPA Performer · 物理乐器仿真工作台</title>
+    <title>JEPA Performer · 具身键盘实时原语工作台</title>
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
     <div id="app" class="workbench">
-      <!-- Top Studio Bar -->
       <header class="topbar">
         <div class="brand">
           <div class="brand-mark">JP</div>
           <div class="brand-text">
             <span class="brand-title">JEPA Performer</span>
-            <span class="brand-sub">MuJoCo 物理乐器与具身演奏工作台</span>
+            <span class="brand-sub">具身灵巧手世界模型 · 实时随机原语推理工作台</span>
           </div>
         </div>
 
-        <nav class="nav-tabs" role="tablist">
-          <button class="nav-tab active" data-tab="sim">仿真演奏 Sim &amp; Play</button>
-          <button class="nav-tab" data-tab="dataset">轨迹采集 Datasets</button>
-          <button class="nav-tab" data-tab="jepa">世界模型 JEPA Lab</button>
-        </nav>
-
         <div class="topbar-right">
-          <label class="select-chip" title="切换乐器场景">
-            <span>乐器</span>
-            <select id="instrument-select"></select>
+          <label class="select-chip" title="实时切换控制器检查点">
+            <span>检查点</span>
+            <select id="checkpoint-select"></select>
           </label>
 
-          <button id="audio-toggle-btn" class="pill-btn audio-off" title="开启/静音钢琴音频合成">
+          <button id="audio-toggle-btn" class="pill-btn audio-off" title="开启/静音物理力度钢琴音频">
             <span class="dot"></span>
             <span id="audio-label">点击开启音频</span>
           </button>
@@ -46,21 +39,16 @@
         </div>
       </header>
 
-      <!-- Main Workspace Body -->
       <main class="workspace-grid">
-        <!-- Left/Center: 3D Stage + Piano Roll Dock -->
         <section class="stage-column">
-          <!-- 3D MuJoCo Viewport -->
           <div class="viewport-card">
             <div id="viewport-mount" class="viewport-mount"></div>
 
-            <!-- Floating Top-Left Stage HUD -->
             <div class="hud-top-left">
-              <div class="hud-pill" id="hud-spec">MuJoCo · 50 Hz · obs 77D · act 16D · 88 Keys</div>
-              <div class="hud-pill accent" id="hud-clock">0.00 s · Beat 0.0</div>
+              <div class="hud-pill" id="hud-spec">MuJoCo · 50 Hz · obs 166D · act 22D · bio22</div>
+              <div class="hud-pill accent" id="hud-clock">0.00 s · mixed_random</div>
             </div>
 
-            <!-- Floating Top-Right Camera Presets -->
             <div class="hud-top-right">
               <button class="cam-btn active" data-cam="pianist">演奏视角</button>
               <button class="cam-btn" data-cam="hero">3/4 透视</button>
@@ -68,46 +56,36 @@
               <button class="cam-btn" data-cam="top">俯视键床</button>
             </div>
 
-            <!-- Floating Bottom Hotkey Bar -->
             <div class="hud-bottom-keys">
-              <div class="quick-key-strip" id="quick-key-strip" style="display:none;"></div>
-              <div class="hotkey-hint"><b>Space</b> 播放/暂停 · <b>R</b> 重置 · 左键旋转 / 滚轮缩放 3D 视口</div>
+              <div class="hotkey-hint">
+                <b>Space</b> 播放/暂停 · <b>N</b> 生成新随机原语 · <b>R</b> 重播当前 · 左键旋转 / 滚轮缩放 3D 视口
+              </div>
             </div>
           </div>
 
-          <!-- Transport + Scrolling Piano Roll Dock -->
           <div class="dock-card">
             <div class="transport-bar">
               <div class="transport-left">
-                <button id="btn-play" class="btn primary">▶ 演奏</button>
-                <button id="btn-reset" class="btn">↺ 重置</button>
+                <button id="btn-play" class="btn primary">▶ 开始推理</button>
+                <button id="btn-resample" class="btn">🎲 新随机原语</button>
+                <button id="btn-reset" class="btn">↺ 重播</button>
 
                 <div class="segmented" id="mode-segmented">
-                  <button class="seg-btn active" data-mode="jepa" id="btn-mode-jepa">JEPA / INTACT 演奏</button>
+                  <button class="seg-btn active" data-mode="controller">具身控制器</button>
                   <button class="seg-btn" data-mode="idle">静止观察</button>
                 </div>
               </div>
 
               <div class="transport-right">
                 <label class="inline-field">
-                  <span>曲目</span>
-                  <select id="piece-select"></select>
+                  <span>原语类型</span>
+                  <select id="category-select"></select>
                 </label>
 
-                <label class="inline-field bpm-field">
-                  <span>BPM <b id="bpm-val">92</b></span>
-                  <input id="bpm-slider" type="range" min="60" max="160" step="2" value="92" />
+                <label class="check-field" title="当前原语播完后自动采样全新未见原语">
+                  <input id="auto-resample-toggle" type="checkbox" checked />
+                  <span>连续换新原语</span>
                 </label>
-
-                <label class="check-field">
-                  <input id="loop-toggle" type="checkbox" checked />
-                  <span>循环</span>
-                </label>
-
-                <button id="btn-record" class="btn record-btn" title="录制当前物理轨迹用于 JEPA 训练">
-                  <span class="rec-dot"></span>
-                  <span id="record-label">录制轨迹</span>
-                </button>
               </div>
             </div>
 
@@ -117,14 +95,12 @@
           </div>
         </section>
 
-        <!-- Right Inspector Sidebar (Switches by Top Tab) -->
         <aside class="inspector-column">
-          <!-- Tab 1: Sim & Play -->
-          <div class="tab-pane active" data-pane="sim">
+          <div class="tab-pane active">
             <div class="panel-card">
               <div class="panel-head">
-                <h3>演奏评测指标</h3>
-                <span class="tag" id="piece-subtitle-tag">88 键全尺寸 A0–C8</span>
+                <h3>实时原语泛化指标</h3>
+                <span class="tag" id="episode-tag">无固定曲目 · 随机原语</span>
               </div>
               <div class="metric-grid">
                 <div class="metric-box highlight">
@@ -132,106 +108,45 @@
                   <span class="m-val" id="m-f1">0.000</span>
                 </div>
                 <div class="metric-box">
-                  <span class="m-label">命中音符</span>
+                  <span class="m-label">命中 / 总数</span>
                   <span class="m-val" id="m-onsets">0 / 0</span>
-                </div>
-                <div class="metric-box">
-                  <span class="m-label">平均时延误差</span>
-                  <span class="m-val" id="m-err">0.0 ms</span>
                 </div>
                 <div class="metric-box">
                   <span class="m-label">误触音符</span>
                   <span class="m-val" id="m-extra">0</span>
+                </div>
+                <div class="metric-box">
+                  <span class="m-label">力度 MAE</span>
+                  <span class="m-val" id="m-vel-mae">0.000</span>
+                </div>
+                <div class="metric-box">
+                  <span class="m-label">最小指尖距</span>
+                  <span class="m-val" id="m-tip-sep">-- mm</span>
+                </div>
+                <div class="metric-box">
+                  <span class="m-label">CPU 推理延迟</span>
+                  <span class="m-val" id="m-latency">-- ms</span>
                 </div>
               </div>
             </div>
 
             <div class="panel-card">
               <div class="panel-head">
-                <h3>五指与琴键物理遥测</h3>
-                <span class="tag">真实接触动力学</span>
+                <h3>五指接触力遥测</h3>
+                <span class="tag">真实 MuJoCo 接触</span>
               </div>
               <div id="telemetry-bars" class="telemetry-list"></div>
             </div>
 
             <div class="panel-card">
               <div class="panel-head">
-                <h3>实时音频与事件日志</h3>
+                <h3>物理击键事件（力度实时映射）</h3>
                 <label class="mini-toggle">
                   <input id="reverb-toggle" type="checkbox" checked />
                   <span>音乐厅混响</span>
                 </label>
               </div>
               <div id="event-log" class="event-log"></div>
-            </div>
-          </div>
-
-          <!-- Tab 2: Datasets -->
-          <div class="tab-pane" data-pane="dataset">
-            <div class="panel-card">
-              <div class="panel-head">
-                <h3>JEPA 轨迹数据集</h3>
-                <button id="btn-refresh-traj" class="mini-btn">刷新</button>
-              </div>
-              <p class="panel-desc">
-                点击底部「录制轨迹」即可将 MuJoCo 的状态观测 <code>obs (77D)</code>、动作 <code>act (16D)</code> 与未来乐谱窗口保存为压缩 <code>.npz</code>，直接供下一阶段 Piano-JEPA 预训练使用。
-              </p>
-              <div id="record-status-box" class="info-banner">未在录制 · 准备就绪</div>
-              <div id="trajectory-list" class="traj-list"></div>
-            </div>
-          </div>
-
-          <!-- Tab 3: JEPA Lab -->
-          <div class="tab-pane" data-pane="jepa">
-            <div class="panel-card">
-              <div class="panel-head">
-                <h3>Piano-JEPA 模型状态</h3>
-                <button id="btn-refresh-jepa" class="mini-btn">刷新</button>
-              </div>
-              <div id="jepa-status-banner" class="info-banner">检测模型权重中...</div>
-              <div class="metric-grid">
-                <div class="metric-box highlight">
-                  <span class="m-label">参数量</span>
-                  <span class="m-val" id="jepa-params">--</span>
-                </div>
-                <div class="metric-box">
-                  <span class="m-label">CPU 推理延迟</span>
-                  <span class="m-val" id="jepa-latency">--</span>
-                </div>
-                <div class="metric-box">
-                  <span class="m-label">Zero-Shot F1</span>
-                  <span class="m-val" id="jepa-zs-f1">--</span>
-                </div>
-                <div class="metric-box">
-                  <span class="m-label">有效秩 erank</span>
-                  <span class="m-val" id="jepa-erank">--</span>
-                </div>
-              </div>
-              <div id="jepa-eval-table" class="traj-list"></div>
-            </div>
-
-            <div class="panel-card">
-              <div class="panel-head">
-                <h3>Piano-JEPA 路线图</h3>
-                <span class="tag">RTX 3060 6GB 优化</span>
-              </div>
-              <div class="roadmap-list">
-                <div class="roadmap-item done">
-                  <div class="rm-badge">阶段 1 · 纯自监督世界模型</div>
-                  <div class="rm-title">88 键 MuJoCo 钢琴 + SADL 防坍缩 JEPA 预训练</div>
-                  <p>全尺寸 88 键实体键床 + 16-DoF 含拇/小指旋转外展右手，纯随机物理探索预训练防坍缩状态编码器。</p>
-                </div>
-                <div class="roadmap-item done">
-                  <div class="rm-badge">阶段 2 · 无专家涌现</div>
-                  <div class="rm-title">能量最小化闭环 RL（《哈农》No.1–20）</div>
-                  <p>零 DP 规划、零指法标注，仅依靠音符命中与手腕能耗最小化自发涌现把位保持与五指协同，详见 <code>docs/JEPA_ARCHITECTURE.md</code>。</p>
-                </div>
-                <div class="roadmap-item">
-                  <div class="rm-badge">阶段 3 · 下一步</div>
-                  <div class="rm-title">大算力扩展 / 双手协同 / 视觉模态</div>
-                  <p>在高内存与更强 GPU 机器上拉长训练步数（2M+ 步）、增大网络容量，探索更复杂曲目与双手演奏。</p>
-                </div>
-              </div>
             </div>
           </div>
         </aside>

@@ -192,6 +192,11 @@ export class PianoRollView {
         let color = "#38bdf8";
         if (!isMulti) {
           color = LANE_LABELS_5[row].color;
+        } else if (typeof note.velocity === "number") {
+          // Encode target velocity visually: pp (cool cyan) -> mf (sky) -> ff (warm amber)
+          if (note.velocity >= 0.78) color = "#f59e0b";
+          else if (note.velocity >= 0.55) color = "#38bdf8";
+          else color = "#818cf8";
         } else if (note.name && note.name.includes("#")) {
           color = "#a78bfa";
         }
