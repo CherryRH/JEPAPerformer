@@ -10,3 +10,4 @@
 ## 入口文件说明
 - `world_model_eval.py`：Stage A 具身世界模型只读评测套件。
 - `primitive_eval.py`：Stage B 5 类键盘动作原语泛化只读评测套件。
+- `song_eval.py`：Stage B 留出未见完整曲目只读评测套件（含发声精度、生物力学与五指分工熵统计）。
