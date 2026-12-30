@@ -5,7 +5,25 @@ from __future__ import annotations
 import mujoco
 import numpy as np
 
-from src.env import Piano88Bio22Env
+from src.env import Piano88Bio22Env, get_rest_normalized_action
+
+
+def test_rest_normalized_action_matches_physical_hover() -> None:
+    env = Piano88Bio22Env()
+    env.reset()
+    raw_rest = get_rest_normalized_action(env.cfg)
+    assert raw_rest.shape == (22,)
+    assert np.all((raw_rest >= -1.0) & (raw_rest <= 1.0))
+
+    wx = float(env.get_wrist_qpos()[0])
+    decoded = env.decode_normalized_action(raw_rest, cur_wrist_x=wx)
+    phys_rest = env.get_rest_action()
+    assert np.allclose(decoded[5:], phys_rest[5:], atol=1e-5)
+
+    for _ in range(30):
+        res = env.step_normalized(raw_rest)
+        assert len(res.note_events) == 0
+        assert float(np.max(res.key_depths)) < 0.05
 
 
 def test_rest_pose_dimensions_and_zero_false_contacts() -> None:

@@ -21,7 +21,7 @@ from src.controller.critic import CriticConfig, TwinQLatentCritic
 from src.controller.mpc import LatentMPCPlanner, MPCConfig
 from src.controller.policy import GoalConditionedTokenController
 from src.data.primitives import load_primitives_config, sample_primitive_episode
-from src.env import Piano88Bio22Env, load_env_config
+from src.env import Piano88Bio22Env, get_rest_normalized_action, load_env_config
 from src.world_model.config import load_world_model_config
 from src.world_model.losses import compute_wm_loss
 from src.world_model.models import build_world_model
@@ -409,6 +409,7 @@ def compute_imagination_loss(
     key_rel_x_scale_m: float = 0.1652,
     tip_x_norm0: torch.Tensor | None = None,
     hist_tip_x_norm: torch.Tensor | None = None,
+    rest_act_norm: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Differentiable H-step latent imagination loss optimizing GoalConditionedTokenController."""
     bsz, horizon, _, _ = goal_seq.shape
@@ -514,7 +515,7 @@ def compute_imagination_loss(
         l_col = F.relu(loss_cfg.min_tip_sep_m - sep).pow(2).mean() * 1000.0
 
         l_abd = act[:, abd_indices].pow(2).mean()
-        l_effort = act.pow(2).mean()
+        l_effort = (act - rest_act_norm).pow(2).mean() if rest_act_norm is not None else act.pow(2).mean()
         l_smooth = (act - prev_act).pow(2).mean() if prev_act is not None else torch.tensor(0.0, device=device)
         prev_act = act
 
@@ -572,6 +573,7 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
     wm_cfg = load_world_model_config(cfg.wm_config_path)
     eval_cfg = load_primitive_eval_config(cfg.eval_config_path)
     env = Piano88Bio22Env(cfg=env_cfg)
+    rest_act_norm_t = torch.from_numpy(get_rest_normalized_action(env_cfg)).to(dev).unsqueeze(0)
 
     ckpt = torch.load(cfg.wm_checkpoint_path, map_location="cpu", weights_only=False)
     obs_mean = ckpt["obs_mean"].astype(np.float32)
@@ -877,6 +879,7 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                     wm, policy, o0, gs, td, ld, tsv, tdx, cfg.imag_loss,
                     prev_act0=pa0, hist_obs_norm=h_obs, hist_goals=h_g,
                     key_rel_x_scale_m=x_scale, tip_x_norm0=tx0, hist_tip_x_norm=h_tx,
+                    rest_act_norm=rest_act_norm_t,
                 )
                 if critic is not None and cfg.critic.w_policy_q > 0.0:
                     with torch.no_grad():
