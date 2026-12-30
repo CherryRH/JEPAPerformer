@@ -20,6 +20,7 @@ from src.controller.config import ControllerConfig, ImagLossConfig, load_control
 from src.controller.critic import CriticConfig, TwinQLatentCritic
 from src.controller.mpc import LatentMPCPlanner, MPCConfig
 from src.controller.policy import GoalConditionedTokenController
+from src.data.midi_corpus import DualHandCorpus, load_midi_corpus_config
 from src.data.primitives import load_primitives_config, sample_primitive_episode
 from src.env import Piano88Bio22Env, get_rest_normalized_action, load_env_config
 from src.listening import ObsAcousticTracker, compute_listening_reward, load_listening_reward_config
@@ -240,6 +241,9 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
     wm_cfg = load_world_model_config(wm_cfg_path)
     ctrl_cfg = load_controller_config(ctrl_cfg_path)
     prim_cfg = load_primitives_config(ctrl_cfg.primitives_config_path)
+    corpus: DualHandCorpus | None = None
+    if ctrl_cfg.corpus_config_path and ctrl_cfg.corpus_mix_prob > 0.0:
+        corpus = DualHandCorpus(load_midi_corpus_config(ctrl_cfg.corpus_config_path))
     listen_rw_cfg = (
         load_listening_reward_config(ctrl_cfg.listening_reward_config_path)
         if ctrl_cfg.listening_reward_config_path
@@ -268,7 +272,14 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
 
     for ep_seed in seeds:
         rng = np.random.default_rng(ep_seed)
-        ep = sample_primitive_episode(env, prim_cfg, rng, duration_sec=ctrl_cfg.dyna.episode_duration_sec)
+        use_corpus = corpus is not None and (float(rng.random()) < ctrl_cfg.corpus_mix_prob)
+        if use_corpus:
+            assert corpus is not None
+            ep = corpus.sample_episode(
+                env, rng, split="train", duration_sec=ctrl_cfg.dyna.episode_duration_sec
+            )
+        else:
+            ep = sample_primitive_episode(env, prim_cfg, rng, duration_sec=ctrl_cfg.dyna.episode_duration_sec)
         jitter_lim = ctrl_cfg.dyna.reset_wrist_jitter_m
         jitter = float(rng.uniform(-jitter_lim, jitter_lim))
         obs = env.reset(seed=ep_seed, initial_wrist_x=ep.initial_wrist_x + jitter)
@@ -392,7 +403,7 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
             hs_cmds,
             ep_times,
             env.key_is_black,
-            forbid_black=prim_cfg.white_keys_only,
+            forbid_black=(corpus.cfg.sampling.white_keys_only if use_corpus and corpus is not None else prim_cfg.white_keys_only),
             min_retrigger_gap_sec=ctrl_cfg.dyna.hindsight_min_retrigger_gap_sec,
         )
         for t in range(n_steps):

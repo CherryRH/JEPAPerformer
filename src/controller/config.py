@@ -105,6 +105,8 @@ class ControllerConfig:
     mpc: MPCConfig = MPCConfig()
     init_checkpoint_path: str = ""
     listening_reward_config_path: str = ""
+    corpus_config_path: str = ""
+    corpus_mix_prob: float = 0.0
     source_path: str = ""
 
 
@@ -235,5 +237,7 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
         mpc=mpc_cfg,
         init_checkpoint_path=str(raw.get("init_checkpoint_path", "")),
         listening_reward_config_path=str(raw.get("listening_reward_config_path", "")),
+        corpus_config_path=str(raw.get("corpus_config_path", "")),
+        corpus_mix_prob=float(raw.get("corpus_mix_prob", 0.0)),
         source_path=str(path),
     )

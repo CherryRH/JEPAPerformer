@@ -10,7 +10,7 @@
 ## 入口文件说明
 - `env/piano88_bio22.yaml`、`env/piano88_bio22_listening.yaml`：88 键钢琴 + `bio22` 物理、指间碰撞与声学编码参数。
 - `listening/reward_base.yaml`：三原则真实物理听觉回报权重配置。
-- `data/explore_base.yaml`、`data/explore_listening.yaml`、`data/primitives_base.yaml`：Stage A 探索与 Stage B 键盘原语配置。
+- `data/explore_base.yaml`、`data/explore_listening.yaml`、`data/primitives_base.yaml`、`data/midi_corpus.yaml`：Stage A 探索、Stage B 键盘原语与双手完整乐谱语料库配置。
 - `world_model/wm_mlp.yaml`、`world_model/wm_token_v4.yaml`、`world_model/wm_token_listening.yaml`：世界模型与声学探针配置。
 - `controller/exec_coldstart.yaml`、`controller/exec_baseline.yaml`、`controller/exec_w01_listening.yaml`：控制器冷启、基线与听觉闭环配置。
 - `eval/world_model.yaml`、`eval/primitives.yaml`：只读评测套件配置。
