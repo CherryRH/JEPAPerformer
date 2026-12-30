@@ -731,6 +731,7 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
     wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window).to(dev)
     policy = GoalConditionedTokenController(cfg.policy, wm_cfg.model.d_token).to(dev)
 
+    init_ckpt: dict[str, Any] | None = None
     if cfg.init_checkpoint_path and Path(cfg.init_checkpoint_path).exists():
         init_ckpt = torch.load(cfg.init_checkpoint_path, map_location="cpu", weights_only=False)
         obs_mean = init_ckpt["obs_mean"].astype(np.float32)
@@ -744,6 +745,9 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
     opt_critic: torch.optim.Optimizer | None = None
     if cfg.critic.enabled:
         critic = TwinQLatentCritic(wm_cfg.model.d_token, cfg.policy.goal_dim, env.act_dim, cfg.critic).to(dev)
+        if init_ckpt is not None and "critic_state_dict" in init_ckpt:
+            critic.load_state_dict(init_ckpt["critic_state_dict"])
+            print(f"[{cfg.exp_name}] warm-started Critic from {cfg.init_checkpoint_path}")
         opt_critic = torch.optim.AdamW(critic.parameters(), lr=cfg.critic.lr, weight_decay=cfg.dyna.imag_weight_decay)
 
     opt_wm = torch.optim.AdamW(wm.parameters(), lr=cfg.dyna.wm_lr, weight_decay=wm_cfg.train.weight_decay)
