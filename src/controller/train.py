@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
 from eval.primitive_eval import evaluate_controller, load_primitive_eval_config
+from eval.song_eval import evaluate_controller_on_songs, load_song_eval_config
 from src.contracts import KeyStrokeCommand, NoteEvent
 from src.controller.config import ControllerConfig, ImagLossConfig, load_controller_config
 from src.controller.critic import CriticConfig, TwinQLatentCritic
@@ -778,10 +781,49 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
     replay: dict[str, np.ndarray] | None = None
     t_start = time.perf_counter()
     eval_history: list[dict[str, Any]] = []
+    out_dir = Path(cfg.checkpoint_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    song_eval_cfg = load_song_eval_config(cfg.song_eval_config_path) if cfg.song_eval_config_path else None
+    best_score = -1e9
+    best_round = 0
+    best_payload: dict[str, Any] | None = None
+    best_eval_entry: dict[str, Any] | None = None
+
+    def _build_payload(wm_sd: dict[str, Any], pol_sd: dict[str, Any], crit_sd: dict[str, Any] | None) -> dict[str, Any]:
+        pl: dict[str, Any] = {
+            "exp_name": cfg.exp_name,
+            "wm_state_dict": wm_sd,
+            "policy_state_dict": pol_sd,
+            "policy_cfg": asdict(cfg.policy),
+            "obs_mean": obs_mean,
+            "obs_std": obs_std,
+            "wm_config_path": cfg.wm_config_path,
+            "env_config_path": cfg.env_config_path,
+        }
+        if crit_sd is not None:
+            pl["critic_state_dict"] = crit_sd
+            pl["critic_cfg"] = asdict(cfg.critic)
+            pl["mpc_cfg"] = asdict(cfg.mpc)
+        return pl
 
     for r in range(1, cfg.dyna.rounds + 1):
         frac = (r - 1) / float(max(1, cfg.dyna.rounds - 1))
         noise_std = cfg.dyna.noise_std_start + frac * (cfg.dyna.noise_std_end - cfg.dyna.noise_std_start)
+        lr_scale = (
+            cfg.dyna.lr_min_ratio + 0.5 * (1.0 - cfg.dyna.lr_min_ratio) * (1.0 + math.cos(math.pi * frac))
+            if cfg.dyna.lr_min_ratio < 1.0
+            else 1.0
+        )
+        for opt, base_lr in (
+            (opt_wm, cfg.dyna.wm_lr),
+            (opt_hs, cfg.dyna.hindsight_lr),
+            (opt_pol, cfg.dyna.imag_lr),
+        ):
+            for pg in opt.param_groups:
+                pg["lr"] = base_lr * lr_scale
+        if opt_critic is not None:
+            for pg in opt_critic.param_groups:
+                pg["lr"] = cfg.critic.lr * lr_scale
         seeds = [cfg.dyna.seed + r * 1000 + i for i in range(cfg.dyna.episodes_per_round)]
 
         wm_cpu_state = {k: v.detach().cpu() for k, v in wm.state_dict().items()}
@@ -1162,14 +1204,74 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
             print(
                 f"    [EVAL r{r:02d}] FrameF1={ov['frame_f1']:.4f} OnsetF1={ov['onset_f1_50ms']:.4f} "
                 f"NoteOffF1={ov['note_offset_f1']:.4f} VelMAE={ov['vel_mae']:.3f} VelCorr={ov['vel_corr']:.3f} "
-                f"Sep={ov['min_tip_sep_mean_mm']:.1f}mm Cross={ov['crossing_rate']*100:.2f}%"
+                f"Sep={ov['min_tip_sep_mean_mm']:.1f}mm Cross={ov['crossing_rate']*100:.2f}% lr_s={lr_scale:.2f}"
             )
-            eval_history.append({"round": r, "eval": ev_rep})
+            song_rep: dict[str, Any] = {}
+            if song_eval_cfg is not None:
+                song_tracker = ObsAcousticTracker(env_cfg, lo) if pol_eval.use_heard_sound else None
+                song_state: dict[str, Any] = {"hidden": None}
+
+                def _song_reset() -> None:
+                    song_state["hidden"] = pol_eval.init_hidden(1, torch.device("cpu"))
+                    if song_tracker is not None:
+                        song_tracker.reset()
+
+                @torch.no_grad()
+                def _song_act_fn(obs_np: np.ndarray, goal_np: np.ndarray) -> np.ndarray:
+                    if song_state["hidden"] is None:
+                        song_state["hidden"] = pol_eval.init_hidden(1, torch.device("cpu"))
+                    on = torch.from_numpy(((obs_np - obs_mean) / obs_std).astype(np.float32)).unsqueeze(0)
+                    gt = torch.from_numpy(goal_np.astype(np.float32)).unsqueeze(0)
+                    hs_t = (
+                        torch.from_numpy(song_tracker.step_and_encode(obs_np)).unsqueeze(0)
+                        if song_tracker is not None
+                        else None
+                    )
+                    z_e = wm_eval.encode(on)
+                    tx_n = (
+                        torch.from_numpy((obs_np[lo.tip_x_rel] / x_scale).astype(np.float32)).unsqueeze(0)
+                        if pol_eval.use_pairwise_geom
+                        else None
+                    )
+                    act_t, song_state["hidden"] = pol_eval.forward_with_state(
+                        z_e, gt, song_state["hidden"], tip_x_norm=tx_n, heard_sound=hs_t
+                    )
+                    return act_t.squeeze(0).numpy()
+
+                song_rep = evaluate_controller_on_songs(_song_act_fn, song_eval_cfg, on_episode_reset=_song_reset)
+                sov = song_rep["overall"]
+                print(
+                    f"    [SONG r{r:02d}] FrameF1={sov['frame_f1']:.4f} OnsetF1={sov['onset_f1_50ms']:.4f} "
+                    f"NoteOff={sov['note_offset_f1']:.4f} Rec={sov['matched_recall']:.3f} "
+                    f"Extra={sov['extra_onset_ratio']:.3f} Cross={sov['crossing_rate']*100:.2f}% "
+                    f"Ent={sov['finger_entropy_norm']:.3f} Act={sov['active_fingers']:.1f}/5"
+                )
+
+            prim_score = 0.5 * (float(ov["frame_f1"]) + float(ov["onset_f1_50ms"]))
+            if song_rep:
+                sov = song_rep["overall"]
+                song_score = 0.5 * (float(sov["frame_f1"]) + float(sov["onset_f1_50ms"]))
+                w_s = float(np.clip(cfg.dyna.best_eval_song_weight, 0.0, 1.0))
+                comp_score = (1.0 - w_s) * prim_score + w_s * song_score
+            else:
+                comp_score = prim_score
+
+            entry = {"round": r, "eval": ev_rep, "song_eval": song_rep, "composite_score": round(comp_score, 4)}
+            eval_history.append(entry)
+            if cfg.dyna.select_best_checkpoint and comp_score > best_score:
+                best_score = comp_score
+                best_round = r
+                best_eval_entry = entry
+                crit_cpu = {k: v.detach().cpu().clone() for k, v in critic.state_dict().items()} if critic is not None else None
+                best_payload = _build_payload(
+                    {k: v.detach().cpu().clone() for k, v in wm.state_dict().items()},
+                    {k: v.detach().cpu().clone() for k, v in policy.state_dict().items()},
+                    crit_cpu,
+                )
+                torch.save(best_payload, out_dir / "controller_best.pt")
+                print(f"    [BEST r{r:02d}] score={best_score:.4f} -> saved controller_best.pt")
 
     train_sec = round(time.perf_counter() - t_start, 2)
-    out_dir = Path(cfg.checkpoint_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    from dataclasses import asdict
 
     mpc_eval_report: dict[str, Any] = {}
     if cfg.mpc.enabled and critic is not None:
@@ -1215,26 +1317,28 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
             f"VelMAE={ov_m['vel_mae']:.3f} VelCorr={ov_m['vel_corr']:.3f} Cross={ov_m['crossing_rate']*100:.2f}%"
         )
 
-    save_payload: dict[str, Any] = {
-        "exp_name": cfg.exp_name,
-        "wm_state_dict": wm.state_dict(),
-        "policy_state_dict": policy.state_dict(),
-        "policy_cfg": asdict(cfg.policy),
-        "obs_mean": obs_mean,
-        "obs_std": obs_std,
-        "wm_config_path": cfg.wm_config_path,
-        "env_config_path": cfg.env_config_path,
-    }
-    if critic is not None:
-        save_payload["critic_state_dict"] = critic.state_dict()
-        save_payload["critic_cfg"] = asdict(cfg.critic)
-        save_payload["mpc_cfg"] = asdict(cfg.mpc)
+    last_payload = _build_payload(
+        wm.state_dict(),
+        policy.state_dict(),
+        critic.state_dict() if critic is not None else None,
+    )
+    torch.save(last_payload, out_dir / "controller_last.pt")
+    if cfg.dyna.select_best_checkpoint and best_payload is not None:
+        torch.save(best_payload, out_dir / "controller.pt")
+        chosen_entry = best_eval_entry
+    else:
+        torch.save(last_payload, out_dir / "controller.pt")
+        chosen_entry = eval_history[-1] if eval_history else None
 
-    torch.save(save_payload, out_dir / "controller.pt")
     report = {
         "exp_name": cfg.exp_name,
         "train_sec": train_sec,
-        "final_eval": eval_history[-1]["eval"] if eval_history else {},
+        "selected_round": best_round if (cfg.dyna.select_best_checkpoint and best_payload is not None) else cfg.dyna.rounds,
+        "best_score": round(best_score, 4) if best_payload is not None else None,
+        "final_eval": chosen_entry["eval"] if chosen_entry else {},
+        "final_song_eval": chosen_entry.get("song_eval", {}) if chosen_entry else {},
+        "last_eval": eval_history[-1]["eval"] if eval_history else {},
+        "last_song_eval": eval_history[-1].get("song_eval", {}) if eval_history else {},
         "mpc_eval": mpc_eval_report,
         "eval_history": eval_history,
     }

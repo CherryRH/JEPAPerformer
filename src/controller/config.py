@@ -60,6 +60,9 @@ class DynaConfig:
     hindsight_filter_clean: bool = False
     hindsight_min_retrigger_gap_sec: float = 0.08
     reset_wrist_jitter_m: float = 0.015
+    lr_min_ratio: float = 1.0
+    select_best_checkpoint: bool = False
+    best_eval_song_weight: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -107,6 +110,7 @@ class ControllerConfig:
     listening_reward_config_path: str = ""
     corpus_config_path: str = ""
     corpus_mix_prob: float = 0.0
+    song_eval_config_path: str = ""
     source_path: str = ""
 
 
@@ -208,6 +212,9 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
             hindsight_filter_clean=bool(d.get("hindsight_filter_clean", False)),
             hindsight_min_retrigger_gap_sec=float(d.get("hindsight_min_retrigger_gap_sec", 0.08)),
             reset_wrist_jitter_m=float(d.get("reset_wrist_jitter_m", 0.015)),
+            lr_min_ratio=float(d.get("lr_min_ratio", 1.0)),
+            select_best_checkpoint=bool(d.get("select_best_checkpoint", False)),
+            best_eval_song_weight=float(d.get("best_eval_song_weight", 0.5)),
         ),
         imag_loss=ImagLossConfig(
             target_press_depth=float(il["target_press_depth"]),
@@ -239,5 +246,6 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
         listening_reward_config_path=str(raw.get("listening_reward_config_path", "")),
         corpus_config_path=str(raw.get("corpus_config_path", "")),
         corpus_mix_prob=float(raw.get("corpus_mix_prob", 0.0)),
+        song_eval_config_path=str(raw.get("song_eval_config_path", "")),
         source_path=str(path),
     )
