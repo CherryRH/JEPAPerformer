@@ -1,0 +1,104 @@
+# Exp W01-CTRL-04b: Controlled 3-way Dataset Ablation — Arm B (80% Real Corpus + 20% Primitives, corpus_mix_prob=0.80)
+
+exp_name: "w01_ctrl04b_mix80"
+env_config_path: "configs/env/piano88_bio22_listening.yaml"
+wm_config_path: "configs/world_model/wm_token_listening.yaml"
+wm_checkpoint_path: "checkpoints/w01_wm01_listening/model.pt"
+init_checkpoint_path: "checkpoints/w01_ctrl03_listening_asi/controller.pt"
+primitives_config_path: "configs/data/primitives_base.yaml"
+corpus_config_path: "configs/data/midi_corpus.yaml"
+corpus_mix_prob: 0.80
+eval_config_path: "configs/eval/primitives.yaml"
+listening_reward_config_path: "configs/listening/reward_base.yaml"
+stage_a_train_path: "data/stage_a_listening/train.npz"
+checkpoint_dir: "checkpoints/w01_ctrl04b_mix80"
+
+policy:
+  goal_dim: 7
+  d_model: 96
+  n_heads: 4
+  n_layers: 2
+  ffn_mult: 2
+  dropout: 0.0
+  use_gru: true
+  independent_finger_heads: true
+  history_warmup_steps: 4
+  use_pairwise_geom: true
+  geom_edge_dim: 6
+  use_heard_sound: true
+
+dyna:
+  seed: 42
+  rounds: 16
+  episodes_per_round: 24
+  episode_duration_sec: 6.5
+  workers: 8
+  replay_max_episodes: 160
+  stage_a_mix_episodes: 48
+  noise_std_start: 0.08
+  noise_std_end: 0.01
+  reset_wrist_jitter_m: 0.015
+  wm_epochs_per_round: 2
+  wm_batch_size: 256
+  wm_lr: 0.00025
+  wm_rollout_horizon: 8
+  wm_window_stride: 4
+  hindsight_epochs_per_round: 1
+  hindsight_lr: 0.0003
+  hindsight_horizon: 8
+  hindsight_min_note_dur_sec: 0.03
+  hindsight_filter_clean: false
+  hindsight_min_retrigger_gap_sec: 0.08
+  imag_epochs_per_round: 4
+  imag_batch_size: 256
+  imag_lr: 0.0007
+  imag_weight_decay: 0.0001
+  imag_horizon: 8
+  imag_window_stride: 4
+  grad_clip_norm: 1.0
+  ema_tau: 0.995
+  onset_lead_steps: 1
+  eval_every_rounds: 8
+
+imag_loss:
+  use_acoustic_probes: true
+  target_press_depth: 0.85
+  w_hit: 1.4
+  w_wrong: 1.0
+  wrong_key_sum: true
+  w_onset_hit: 1.0
+  w_onset_false: 1.0
+  w_strike_vel: 2.5
+  w_wrist_align: 1.5
+  wrist_deadzone_dx: 0.33
+  wrist_dx_gain: 2.5
+  strike_vel_target_thresh: 0.05
+  strike_vel_smooth_beta: 0.05
+  w_collision: 1.2
+  min_tip_sep_m: 0.015
+  w_smooth: 2.6
+  w_abd_reg: 0.0
+  w_effort: 0.30
+  w_hold_vel: 0.0
+  wrong_barrier_thresh: 0.25
+  wrong_barrier_weight: 0.0
+  horizon_decay: 0.94
+
+critic:
+  enabled: true
+  distributional: true
+  use_heard_sound: true
+  num_bins: 51
+  vmin: -5.0
+  vmax: 5.0
+  warmup_rounds: 0
+  hidden_dim: 256
+  goal_embed_dim: 64
+  lr: 0.0004
+  gamma: 0.96
+  tau: 0.995
+  epochs_per_round: 2
+  w_policy_q: 0.80
+
+mpc:
+  enabled: false
