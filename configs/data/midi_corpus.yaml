@@ -94,7 +94,7 @@ sampling:
   allow_white_key_diatonic_snap: false
   max_black_ratio_in_window: 0.0
   max_polyphony: 3
-  max_chord_span_semitones: 12
+  max_chord_span_semitones: 9
   simultaneous_onset_tol_sec: 0.025
   collection_weights:
     hanon: 0.28
@@ -111,7 +111,7 @@ augmentation:
   # "chromatic" shifts by integer semitones.
   transpose_mode: "diatonic_white"
   transpose_steps_range: [-5, 5]
-  tempo_scale_range: [0.78, 1.25]
+  tempo_scale_range: [0.70, 1.25]
   velocity_scale_range: [0.78, 1.22]
   velocity_shift_range: [-0.10, 0.10]
   velocity_jitter_std: 0.04

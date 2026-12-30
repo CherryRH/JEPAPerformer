@@ -1,0 +1,22 @@
+# Clean-Sound Listening-First physical reward configuration
+# Enforces strict net-negative reward on dirty strikes (w_extra_onset > w_onset)
+# so grazing black keys, smashing neighbor white keys, or double-tap bouncing never profits.
+
+onset_tol_sec: 0.050
+
+# Principle 1: Full 88-key clean acoustic fidelity (R_sound)
+w_onset: 3.2
+w_vel_err: 0.7
+w_extra_onset: 4.2
+w_sustain_hit: 1.2
+w_sustain_wrong: 2.4
+
+# Principle 2: Potential-based out-of-span macro-reach shaping (F_reach = gamma*Phi' - Phi)
+w_reach: 1.5
+reach_gamma: 0.96
+reach_half_span_m: 0.055
+reach_scale_m: 0.1652
+
+# Principle 3: Minimal macro biomechanical smoothness + rest-pose effort (R_bio)
+w_smooth: 0.28
+w_rest_effort: 0.06
