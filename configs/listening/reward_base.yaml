@@ -1,0 +1,20 @@
+# Three-principle Listening-First physical reward configuration
+
+onset_tol_sec: 0.050
+
+# Principle 1: Full 88-key acoustic fidelity (R_sound)
+w_onset: 3.0
+w_vel_err: 0.6
+w_extra_onset: 2.0
+w_sustain_hit: 1.0
+w_sustain_wrong: 1.2
+
+# Principle 2: Potential-based out-of-span macro-reach shaping (F_reach = gamma*Phi' - Phi)
+w_reach: 1.5
+reach_gamma: 0.96
+reach_half_span_m: 0.055
+reach_scale_m: 0.1652
+
+# Principle 3: Minimal macro biomechanical smoothness + rest-pose effort (R_bio)
+w_smooth: 0.25
+w_rest_effort: 0.05

@@ -8,7 +8,8 @@
 - 输出：强类型不可变配置对象（dataclass），注入至 `src/` 与 `eval/`。
 
 ## 入口文件说明
-- `env/piano88_bio22.yaml`：88 键钢琴 + `bio22` 22-DoF 灵巧手物理与 `GoalHorizon` 参数。
+- `env/piano88_bio22.yaml`、`env/piano88_bio22_listening.yaml`：88 键钢琴 + `bio22` 物理、指间碰撞与声学编码参数。
+- `listening/reward_base.yaml`：三原则真实物理听觉回报权重配置。
 - `data/explore_base.yaml`、`data/primitives_base.yaml`：Stage A 探索与 Stage B 键盘原语配置。
 - `world_model/wm_mlp.yaml`、`world_model/wm_token_v4.yaml`：世界模型基线与实体解耦 Token 配置。
 - `controller/exec_coldstart.yaml`、`controller/exec_baseline.yaml`：控制器冷启与基线精修配置。

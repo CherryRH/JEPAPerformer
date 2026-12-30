@@ -19,8 +19,9 @@ JEPAPerformer/
 ├── AGENTS.md                 # 工程规范、零魔法数字红线与交付自检
 ├── configs/                  # 唯一参数配置源（env / data / world_model / controller / eval / workbench）
 ├── src/
-│   ├── contracts/            # Tier 1 / Tier 2 解耦契约（KeyStrokeCommand / GoalHorizon）
+│   ├── contracts/            # Tier 1 / Tier 2 解耦契约（GoalHorizon / HeardSound）
 │   ├── env/                  # 88 键 MuJoCo 钢琴 + bio22 22-DoF 灵巧手仿真
+│   ├── listening/            # 三原则真实物理听觉回报函数（R_sound / F_reach / R_bio）
 │   ├── data/                 # 无乐谱物理探索采样器 & 键盘动作原语生成器
 │   ├── world_model/          # Stage A 具身 JEPA 世界模型（MLP / 实体解耦 Token）
 │   ├── controller/           # Stage B Goal-Conditioned 分指控制器、Critic 与 Latent MPC

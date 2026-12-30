@@ -129,6 +129,15 @@ def _build_bio22_hand_xml(cfg: EnvConfig) -> tuple[str, list[str]]:
     wx, wy, wz = h.wrist_origin
     tip_fric = _fmt3(h.tip_friction)
     tip_sol = _fmt2(h.tip_solref)
+    if h.enable_inter_finger_collision:
+        tip_con = 'contype="2" conaffinity="7"'
+        phalanx_con = (
+            f'contype="4" conaffinity="6" '
+            f'friction="{_fmt3(h.inter_finger_friction)}" solref="{_fmt2(h.inter_finger_solref)}"'
+        )
+    else:
+        tip_con = 'contype="2" conaffinity="1"'
+        phalanx_con = 'contype="0" conaffinity="0"'
 
     metacarpal_geoms: list[str] = [
         '        <geom name="g_meta_0" type="capsule" fromto="-0.030 0.008 -0.004 -0.042 0.036 -0.010" '
@@ -156,13 +165,13 @@ def _build_bio22_hand_xml(cfg: EnvConfig) -> tuple[str, list[str]]:
             <joint name="j_th_mcp_abd" type="hinge" axis="0 0 1" limited="true" range="{_fmt2(jr['mcp_abd'])}" damping="{ta['mcp_abd'].damping}" armature="{ta['mcp_abd'].armature}" />
             <joint name="j_th_mcp_flex" type="hinge" axis="-1 0 0" limited="true" range="{_fmt2(jr['mcp_flex'])}" damping="{ta['mcp_flex'].damping}" armature="{ta['mcp_flex'].armature}" />
             <geom name="g_f0_knuckle" type="sphere" pos="0 0 0" size="0.0074" mass="0.003" rgba="0.68 0.73 0.80 1" contype="0" conaffinity="0" />
-            <geom name="g_f0_prox" type="capsule" fromto="0 0 0 0 0.028 0" size="0.0065" mass="0.011" rgba="0.86 0.89 0.93 1" contype="0" conaffinity="0" />
+            <geom name="g_f0_prox" type="capsule" fromto="0 0 0 0 0.028 0" size="0.0065" mass="0.011" rgba="0.86 0.89 0.93 1" {phalanx_con} />
             <body name="finger_0_dist" pos="0 0.028 0" gravcomp="1">
               <joint name="j_th_ip" type="hinge" axis="-1 0 0" limited="true" range="{_fmt2(jr['ip'])}" damping="{ta['ip'].damping}" armature="{ta['ip'].armature}" />
               <geom name="g_f0_pip_joint" type="sphere" pos="0 0 0" size="0.0068" mass="0.003" rgba="0.65 0.70 0.78 1" contype="0" conaffinity="0" />
-              <geom name="g_f0_dist" type="capsule" fromto="0 0 0 0 0.026 0" size="0.0060" mass="0.009" rgba="0.86 0.89 0.93 1" contype="0" conaffinity="0" />
+              <geom name="g_f0_dist" type="capsule" fromto="0 0 0 0 0.026 0" size="0.0060" mass="0.009" rgba="0.86 0.89 0.93 1" {phalanx_con} />
               <geom name="g_f0_tip" type="sphere" pos="0 0.026 0" size="0.0062" mass="0.008" rgba="0.28 0.78 0.95 1"
-                    contype="2" conaffinity="1" friction="{tip_fric}" solref="{tip_sol}" />
+                    {tip_con} friction="{tip_fric}" solref="{tip_sol}" />
               <site name="s_f0_tip" pos="0 0.026 0" size="0.004" />
             </body>
           </body>
@@ -215,16 +224,16 @@ def _build_bio22_hand_xml(cfg: EnvConfig) -> tuple[str, list[str]]:
           <geom name="g_f{f.index}_knuckle" type="sphere" pos="0 0 0" size="{f.r1 * 1.12:.5f}"
                 mass="0.004" rgba="0.72 0.76 0.82 1" contype="0" conaffinity="0" />
           <geom name="g_f{f.index}_prox" type="capsule" fromto="0 0 0 0 {f.l1:.5f} 0"
-                size="{f.r1:.5f}" mass="0.014" rgba="0.86 0.89 0.93 1" contype="0" conaffinity="0" />
+                size="{f.r1:.5f}" mass="0.014" rgba="0.86 0.89 0.93 1" {phalanx_con} />
           <body name="finger_{f.index}_dist" pos="0 {f.l1:.5f} 0" gravcomp="1">
             <joint name="j_{f.prefix}_pip" type="hinge" axis="-1 0 0"
                    limited="true" range="{_fmt2(pip_a.joint_range)}" damping="{pip_a.damping}" armature="{pip_a.armature}" />
             <geom name="g_f{f.index}_pip_joint" type="sphere" pos="0 0 0" size="{f.r2 * 1.12:.5f}"
                   mass="0.003" rgba="0.65 0.70 0.78 1" contype="0" conaffinity="0" />
             <geom name="g_f{f.index}_dist" type="capsule" fromto="0 0 0 0 {f.l2:.5f} 0"
-                  size="{f.r2:.5f}" mass="0.010" rgba="0.86 0.89 0.93 1" contype="0" conaffinity="0" />
+                  size="{f.r2:.5f}" mass="0.010" rgba="0.86 0.89 0.93 1" {phalanx_con} />
             <geom name="g_f{f.index}_tip" type="sphere" pos="0 {f.l2:.5f} 0" size="{f.r_tip:.5f}"
-                  mass="0.008" rgba="0.28 0.78 0.95 1" contype="2" conaffinity="1"
+                  mass="0.008" rgba="0.28 0.78 0.95 1" {tip_con}
                   friction="{tip_fric}" solref="{tip_sol}" />
             <site name="s_f{f.index}_tip" pos="0 {f.l2:.5f} 0" size="0.004" />
           </body>
