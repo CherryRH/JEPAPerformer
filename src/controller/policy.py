@@ -11,6 +11,61 @@ import torch.nn.functional as F
 from src.controller.config import PolicyArchConfig
 
 
+class _AcousticDiscrepancyBlock(nn.Module):
+    """Symmetric cross-attention between GoalSound and HeardSound tokens using pitch-loudness discrepancy edges."""
+
+    def __init__(self, d_model: int, n_heads: int) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.d_head = d_model // n_heads
+        self.norm_q = nn.LayerNorm(d_model)
+        self.norm_kv = nn.LayerNorm(d_model)
+        self.q_proj = nn.Linear(d_model, d_model)
+        self.k_proj = nn.Linear(d_model, d_model)
+        self.v_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model)
+
+        # Edge features between event i (query) and event j (key): [dx, |dx|, vel_diff, kv_sustain, kv_valid]
+        self.edge_bias = nn.Sequential(nn.Linear(5, 32), nn.SiLU(), nn.Linear(32, n_heads))
+        self.edge_val = nn.Sequential(nn.Linear(5, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
+
+    def forward(
+        self,
+        q_tok: torch.Tensor,
+        kv_tok: torch.Tensor,
+        q_raw: torch.Tensor,
+        kv_raw: torch.Tensor,
+    ) -> torch.Tensor:
+        # q_tok: (B, Nq, D), kv_tok: (B, Nk, D), q_raw: (B, Nq, 7), kv_raw: (B, Nk, 7)
+        bsz, nq, d = q_tok.shape
+        nk = kv_tok.shape[1]
+
+        q = self.q_proj(self.norm_q(q_tok)).view(bsz, nq, self.n_heads, self.d_head).transpose(1, 2)
+        k = self.k_proj(self.norm_kv(kv_tok)).view(bsz, nk, self.n_heads, self.d_head).transpose(1, 2)
+        v = self.v_proj(self.norm_kv(kv_tok)).view(bsz, nk, self.n_heads, self.d_head).transpose(1, 2)
+
+        dx = kv_raw[:, None, :, 0] - q_raw[:, :, None, 0]
+        abs_dx = dx.abs()
+        vel_diff = kv_raw[:, None, :, 3] - q_raw[:, :, None, 3]
+        kv_sustain = kv_raw[:, None, :, 5].expand(-1, nq, -1)
+        kv_valid = kv_raw[:, None, :, 6].expand(-1, nq, -1)
+        edge = torch.stack([dx, abs_dx, vel_diff, kv_sustain, kv_valid], dim=-1)
+
+        logits = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_head)
+        logits = logits + self.edge_bias(edge).permute(0, 3, 1, 2)
+
+        kv_pad = kv_raw[:, :, 6] < 0.5
+        all_pad = kv_pad.all(dim=1, keepdim=True)
+        safe_pad = kv_pad & (~all_pad)
+        logits = logits.masked_fill(safe_pad[:, None, None, :], -1e9)
+
+        attn = F.softmax(logits, dim=-1) * (~all_pad[:, None, None, :]).float()
+        val_out = torch.matmul(attn, v).transpose(1, 2).reshape(bsz, nq, d)
+        e_val = (attn.mean(dim=1).unsqueeze(-1) * self.edge_val(edge)).sum(dim=2)
+        return q_tok + self.out_proj(val_out + e_val)
+
+
 class _PairwiseGeomGoalBlock(nn.Module):
     """Body-to-Goal Cross-Attention with explicit pairwise (finger_i, goal_k) relative geometry bias & edge values."""
 
@@ -129,6 +184,18 @@ class GoalConditionedTokenController(nn.Module):
         self.goal_type_emb = nn.Parameter(torch.randn(1, 1, d) * 0.02)
         self.key_type_emb = nn.Parameter(torch.randn(1, 1, d) * 0.02)
 
+        self.use_heard_sound = cfg.use_heard_sound
+        if self.use_heard_sound:
+            self.heard_encoder = nn.Sequential(
+                nn.Linear(cfg.goal_dim, d),
+                nn.LayerNorm(d),
+                nn.SiLU(),
+                nn.Linear(d, d),
+            )
+            self.heard_type_emb = nn.Parameter(torch.randn(1, 1, d) * 0.02)
+            self.goal_to_heard = _AcousticDiscrepancyBlock(d, cfg.n_heads)
+            self.heard_to_goal = _AcousticDiscrepancyBlock(d, cfg.n_heads)
+
         self.blocks = nn.ModuleList(
             [_BodyGoalCrossBlock(d, cfg.n_heads, cfg.ffn_mult, cfg.dropout) for _ in range(cfg.n_layers)]
         )
@@ -163,12 +230,27 @@ class GoalConditionedTokenController(nn.Module):
         goal_horizon: torch.Tensor,
         hidden: torch.Tensor | None = None,
         tip_x_norm: torch.Tensor | None = None,
+        heard_sound: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Compute bounded [-1, 1]^22 motor action and updated per-body GRU hidden state."""
         bsz = z_tokens.shape[0]
         body = self.body_in(z_tokens[:, :6, :])  # (B, 6, d)
         keys = self.key_in(z_tokens[:, 6:, :]) + self.key_type_emb  # (B, 15, d)
         goals = self.goal_encoder(goal_horizon) + self.goal_type_emb  # (B, K, d)
+
+        heard_toks: torch.Tensor | None = None
+        heard_pad: torch.Tensor | None = None
+        if self.use_heard_sound:
+            hs_in = (
+                torch.zeros_like(goal_horizon)
+                if heard_sound is None
+                else heard_sound
+            )
+            heard_raw_emb = self.heard_encoder(hs_in) + self.heard_type_emb
+            goals_enriched = self.goal_to_heard(goals, heard_raw_emb, goal_horizon, hs_in)
+            heard_toks = self.heard_to_goal(heard_raw_emb, goals, hs_in, goal_horizon)
+            goals = goals_enriched
+            heard_pad = hs_in[:, :, 6] < 0.5
 
         goal_pad = goal_horizon[:, :, 6] < 0.5
         if self.use_pairwise_geom:
@@ -191,8 +273,12 @@ class GoalConditionedTokenController(nn.Module):
             body = self.geom_block(body, goals, edge_feats, goal_pad)
 
         key_pad = torch.zeros(bsz, keys.shape[1], dtype=torch.bool, device=z_tokens.device)
-        ctx_pad = torch.cat([goal_pad, key_pad], dim=1)
-        context = torch.cat([goals, keys], dim=1)
+        if heard_toks is not None and heard_pad is not None:
+            ctx_pad = torch.cat([goal_pad, heard_pad, key_pad], dim=1)
+            context = torch.cat([goals, heard_toks, keys], dim=1)
+        else:
+            ctx_pad = torch.cat([goal_pad, key_pad], dim=1)
+            context = torch.cat([goals, keys], dim=1)
 
         for blk in self.blocks:
             body = blk(body, context, context_key_padding_mask=ctx_pad)

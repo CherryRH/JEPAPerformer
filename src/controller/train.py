@@ -22,6 +22,7 @@ from src.controller.mpc import LatentMPCPlanner, MPCConfig
 from src.controller.policy import GoalConditionedTokenController
 from src.data.primitives import load_primitives_config, sample_primitive_episode
 from src.env import Piano88Bio22Env, get_rest_normalized_action, load_env_config
+from src.listening import ObsAcousticTracker, compute_listening_reward, load_listening_reward_config
 from src.world_model.config import load_world_model_config
 from src.world_model.losses import compute_wm_loss
 from src.world_model.models import build_world_model
@@ -239,6 +240,12 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
     wm_cfg = load_world_model_config(wm_cfg_path)
     ctrl_cfg = load_controller_config(ctrl_cfg_path)
     prim_cfg = load_primitives_config(ctrl_cfg.primitives_config_path)
+    listen_rw_cfg = (
+        load_listening_reward_config(ctrl_cfg.listening_reward_config_path)
+        if ctrl_cfg.listening_reward_config_path
+        else None
+    )
+    rest_act_norm = get_rest_normalized_action(env_cfg)
 
     env = Piano88Bio22Env(cfg=env_cfg)
     wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)
@@ -255,8 +262,8 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
     max_ev = env_cfg.goal_horizon.max_events
     lead_sec = ctrl_cfg.dyna.onset_lead_steps * env.control_dt
 
-    obs_list, act_list, goal_list, hs_goal_list, hs_clean_list = [], [], [], [], []
-    tip_list, force_list, svel_list, rew_list = [], [], [], []
+    obs_list, act_list, goal_list, hs_goal_list, hs_clean_list, heard_list = [], [], [], [], [], []
+    tip_list, force_list, svel_list, onset_list, ring_list, rew_list = [], [], [], [], [], []
     td_list, lead_list, tsvel_list, tdx_list = [], [], [], []
 
     for ep_seed in seeds:
@@ -269,10 +276,13 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
         ep_obs = np.zeros((n_steps + 1, env.obs_dim), dtype=np.float32)
         ep_act = np.zeros((n_steps, env.act_dim), dtype=np.float32)
         ep_goal = np.zeros((n_steps + 1, max_ev, ctrl_cfg.policy.goal_dim), dtype=np.float32)
+        ep_heard = np.zeros((n_steps + 1, env_cfg.heard_sound.max_events, ctrl_cfg.policy.goal_dim), dtype=np.float32)
         ep_hs_goal = np.zeros((n_steps, max_ev, ctrl_cfg.policy.goal_dim), dtype=np.float32)
         ep_tips = np.zeros((n_steps + 1, 5, 3), dtype=np.float32)
         ep_forces = np.zeros((n_steps + 1, 5), dtype=np.float32)
         ep_svel = np.zeros((n_steps + 1, win), dtype=np.float32)
+        ep_onset = np.zeros((n_steps + 1, win), dtype=np.float32)
+        ep_ring = np.zeros((n_steps + 1, win), dtype=np.float32)
         ep_rew = np.zeros(n_steps, dtype=np.float32)
         ep_td = np.zeros((n_steps, win), dtype=np.float32)
         ep_lead = np.zeros((n_steps, win), dtype=np.float32)
@@ -282,7 +292,7 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
         ep_wx = np.zeros(n_steps, dtype=np.float32)
         ep_events: list[NoteEvent] = []
         matched_cmds: set[int] = set()
-        prev_raw_act = np.zeros(env.act_dim, dtype=np.float32)
+        prev_raw_act = rest_act_norm.copy() if listen_rw_cfg is not None else np.zeros(env.act_dim, dtype=np.float32)
 
         ep_obs[0] = obs
         ep_tips[0] = env.get_tip_positions() - np.array([env.get_wrist_qpos()[0], 0.0, 0.0], dtype=np.float32)
@@ -296,32 +306,51 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
                 ep_times[t] = t_sec
                 ep_wx[t] = wx
                 goal = env.encode_goal_horizon(ep.commands, current_time=t_sec, wrist_x=wx)
+                heard = env.encode_heard_sound(current_time=t_sec, wrist_x=wx)
                 ep_goal[t] = goal
+                ep_heard[t] = heard
 
                 o_norm = torch.from_numpy(((obs - obs_mean) / obs_std).astype(np.float32)).unsqueeze(0)
                 g_t = torch.from_numpy(goal).unsqueeze(0)
+                h_t = torch.from_numpy(heard).unsqueeze(0) if policy.use_heard_sound else None
                 z = wm.encode(o_norm)
                 tip_x_n = (
                     torch.from_numpy((obs[env.obs_layout.tip_x_rel] / x_scale).astype(np.float32)).unsqueeze(0)
                     if policy.use_pairwise_geom
                     else None
                 )
-                act_t, hidden = policy.forward_with_state(z, g_t, hidden, tip_x_norm=tip_x_n)
+                act_t, hidden = policy.forward_with_state(z, g_t, hidden, tip_x_norm=tip_x_n, heard_sound=h_t)
                 raw_act = act_t.squeeze(0).numpy()
                 if noise_std > 0.0:
                     raw_act = np.clip(raw_act + rng.normal(0.0, noise_std, size=raw_act.shape).astype(np.float32), -1.0, 1.0)
                 ep_act[t] = raw_act
 
                 res = env.step_normalized(raw_act)
-                ep_rew[t] = _compute_real_step_reward(
-                    ep.commands,
-                    matched_cmds,
-                    res,
-                    raw_act,
-                    prev_raw_act,
-                    ctrl_cfg.critic,
-                    ctrl_cfg.imag_loss.min_tip_sep_m,
-                )
+                if listen_rw_cfg is not None:
+                    bd = compute_listening_reward(
+                        ep.commands,
+                        matched_cmds,
+                        res,
+                        prev_wrist_x=wx,
+                        prev_time_sec=t_sec,
+                        key_x=env.key_x,
+                        lookahead_sec=env_cfg.goal_horizon.lookahead_sec,
+                        raw_act=raw_act,
+                        prev_raw_act=prev_raw_act,
+                        rest_act_norm=rest_act_norm,
+                        cfg=listen_rw_cfg,
+                    )
+                    ep_rew[t] = bd.total
+                else:
+                    ep_rew[t] = _compute_real_step_reward(
+                        ep.commands,
+                        matched_cmds,
+                        res,
+                        raw_act,
+                        prev_raw_act,
+                        ctrl_cfg.critic,
+                        ctrl_cfg.imag_loss.min_tip_sep_m,
+                    )
                 prev_raw_act = raw_act.copy()
 
                 obs = res.obs
@@ -329,14 +358,19 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
                 wx_next = float(res.wrist_qpos[0])
                 ep_tips[t + 1] = res.tip_positions - np.array([wx_next, 0.0, 0.0], dtype=np.float32)
                 ep_forces[t + 1] = res.finger_forces
+                c_idx = int(np.argmin(np.abs(env.key_x - wx_next)))
+                for s in range(win):
+                    ki = c_idx - half + s
+                    if 0 <= ki < len(res.key_pressed):
+                        ep_ring[t + 1, s] = float(res.key_pressed[ki])
                 if res.note_events:
                     ep_events.extend(res.note_events)
-                    c_idx = int(np.argmin(np.abs(env.key_x - wx_next)))
                     for ev in res.note_events:
                         if ev.type == "note_on":
                             slot = ev.key_index - (c_idx - half)
                             if 0 <= slot < win:
                                 ep_svel[t + 1, slot] = max(ep_svel[t + 1, slot], float(ev.velocity))
+                                ep_onset[t + 1, slot] = 1.0
 
                 td, ld, tsv, tdx = _compute_local_targets(ep.commands, res.time, wx_next, env, lead_sec)
                 ep_td[t] = td
@@ -344,9 +378,10 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
                 ep_tsvel[t] = tsv
                 ep_tdx[t] = tdx
 
-            ep_goal[n_steps] = env.encode_goal_horizon(
-                ep.commands, current_time=float(env.data.time), wrist_x=float(env.get_wrist_qpos()[0])
-            )
+            t_end = float(env.data.time)
+            wx_end = float(env.get_wrist_qpos()[0])
+            ep_goal[n_steps] = env.encode_goal_horizon(ep.commands, current_time=t_end, wrist_x=wx_end)
+            ep_heard[n_steps] = env.encode_heard_sound(current_time=t_end, wrist_x=wx_end)
 
         hs_cmds = build_hindsight_commands(
             ep_events,
@@ -366,11 +401,14 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
         obs_list.append(ep_obs)
         act_list.append(ep_act)
         goal_list.append(ep_goal)
+        heard_list.append(ep_heard)
         hs_goal_list.append(ep_hs_goal)
         hs_clean_list.append(hs_clean)
         tip_list.append(ep_tips)
         force_list.append(ep_forces)
         svel_list.append(ep_svel)
+        onset_list.append(ep_onset)
+        ring_list.append(ep_ring)
         rew_list.append(ep_rew)
         td_list.append(ep_td)
         lead_list.append(ep_lead)
@@ -381,17 +419,54 @@ def _collect_rollout_chunk(args: tuple[Any, ...]) -> dict[str, np.ndarray]:
         "obs": np.stack(obs_list, axis=0),
         "actions": np.stack(act_list, axis=0),
         "goals": np.stack(goal_list, axis=0),
+        "heard_sounds": np.stack(heard_list, axis=0),
         "hs_goals": np.stack(hs_goal_list, axis=0),
         "hs_clean": np.stack(hs_clean_list, axis=0),
         "tip_pos_rel": np.stack(tip_list, axis=0),
         "forces": np.stack(force_list, axis=0),
         "local_strike_vel": np.stack(svel_list, axis=0),
+        "local_onset": np.stack(onset_list, axis=0),
+        "local_ringing": np.stack(ring_list, axis=0),
         "rewards": np.stack(rew_list, axis=0),
         "target_depths": np.stack(td_list, axis=0),
         "onset_lead": np.stack(lead_list, axis=0),
         "target_strike_vel": np.stack(tsvel_list, axis=0),
         "target_dx": np.stack(tdx_list, axis=0),
     }
+
+
+def _synthesize_imagined_heard_tokens(
+    probes: dict[str, torch.Tensor],
+    key_x_norm: torch.Tensor,
+    key_is_black: torch.Tensor,
+    max_events: int,
+) -> torch.Tensor:
+    """Convert imagined WM acoustic probes (detached) into symmetric (B, max_events, 7) HeardSound tokens."""
+    ring_p = probes["local_ringing_prob"].detach()  # (B, 15)
+    on_p = probes["local_onset_prob"].detach()      # (B, 15)
+    svel = probes["local_strike_vel"].detach()      # (B, 15)
+    score = torch.maximum(ring_p, on_p)
+    bsz, n_keys = score.shape
+    k = min(max_events, n_keys)
+    top_scores, top_idx = torch.topk(score, k=k, dim=-1)  # (B, k)
+
+    rx = torch.gather(key_x_norm, 1, top_idx)
+    blk = torch.gather(key_is_black, 1, top_idx)
+    vel = torch.gather(svel, 1, top_idx)
+    rg = torch.gather(ring_p, 1, top_idx)
+    on = torch.gather(on_p, 1, top_idx)
+    valid = (top_scores > 0.45).float()
+    since_on = (1.0 - on).clamp(0.0, 1.0) * 0.15
+
+    out = torch.zeros(bsz, max_events, 7, device=ring_p.device, dtype=ring_p.dtype)
+    out[:, :k, 0] = rx * valid
+    out[:, :k, 1] = blk * valid
+    out[:, :k, 2] = blk * valid
+    out[:, :k, 3] = vel * valid
+    out[:, :k, 4] = since_on * valid
+    out[:, :k, 5] = rg * valid
+    out[:, :k, 6] = valid
+    return out
 
 
 def compute_imagination_loss(
@@ -411,6 +486,10 @@ def compute_imagination_loss(
     tip_x_norm0: torch.Tensor | None = None,
     hist_tip_x_norm: torch.Tensor | None = None,
     rest_act_norm: torch.Tensor | None = None,
+    heard0: torch.Tensor | None = None,
+    hist_heard: torch.Tensor | None = None,
+    local_key_x_norm0: torch.Tensor | None = None,
+    local_key_is_black0: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Differentiable H-step latent imagination loss optimizing GoalConditionedTokenController."""
     bsz, horizon, _, _ = goal_seq.shape
@@ -429,7 +508,8 @@ def compute_imagination_loss(
                     )
                 else:
                     tx_k = None
-                _, hidden = policy.forward_with_state(z_k, hist_goals[:, k], hidden, tip_x_norm=tx_k)
+                hs_k = hist_heard[:, k] if (policy.use_heard_sound and hist_heard is not None) else None
+                _, hidden = policy.forward_with_state(z_k, hist_goals[:, k], hidden, tip_x_norm=tx_k, heard_sound=hs_k)
         z = wm.encode(obs0_norm)
 
     steps = torch.arange(horizon, device=device, dtype=torch.float32)
@@ -438,6 +518,8 @@ def compute_imagination_loss(
 
     l_hit_acc = torch.tensor(0.0, device=device)
     l_wrong_acc = torch.tensor(0.0, device=device)
+    l_onset_hit_acc = torch.tensor(0.0, device=device)
+    l_onset_false_acc = torch.tensor(0.0, device=device)
     l_svel_acc = torch.tensor(0.0, device=device)
     l_hold_vel_acc = torch.tensor(0.0, device=device)
     l_wrist_acc = torch.tensor(0.0, device=device)
@@ -448,6 +530,8 @@ def compute_imagination_loss(
 
     prev_act: torch.Tensor | None = prev_act0
     abd_indices = (5, 7, 10, 13, 16, 19)
+    cur_heard: torch.Tensor | None = heard0 if policy.use_heard_sound else None
+    max_heard_ev = heard0.shape[1] if heard0 is not None else goal_seq.shape[2]
 
     for h in range(horizon):
         if policy.use_pairwise_geom:
@@ -457,36 +541,81 @@ def compute_imagination_loss(
                 tx_h = wm.predict_probes(z)["tip_pos_rel"][:, :, 0].detach() / key_rel_x_scale_m
         else:
             tx_h = None
-        act, hidden = policy.forward_with_state(z, goal_seq[:, h], hidden, tip_x_norm=tx_h)
+        act, hidden = policy.forward_with_state(z, goal_seq[:, h], hidden, tip_x_norm=tx_h, heard_sound=cur_heard)
         z = wm.predict_step(z, act)
         probes = wm.predict_probes(z)
         w = h_w[h]
+
+        if (
+            policy.use_heard_sound
+            and "local_ringing_prob" in probes
+            and local_key_x_norm0 is not None
+            and local_key_is_black0 is not None
+        ):
+            cur_heard = _synthesize_imagined_heard_tokens(probes, local_key_x_norm0, local_key_is_black0, max_heard_ev)
 
         pred_d = probes["local_depths"]
         td = target_depths[:, h]
         lead = onset_lead[:, h]
 
         hit_mask = td > 0.5
-        if torch.any(hit_mask):
-            l_hit = F.relu(loss_cfg.target_press_depth - pred_d[hit_mask]).pow(2).mean()
-        else:
-            l_hit = torch.tensor(0.0, device=device)
-
         wrong_mask = (~hit_mask) & (lead < 0.5)
-        if torch.any(wrong_mask):
-            if loss_cfg.wrong_key_sum:
-                per_key_wrong = pred_d.pow(2)
-                if loss_cfg.wrong_barrier_weight > 0.0:
-                    per_key_wrong = per_key_wrong + loss_cfg.wrong_barrier_weight * F.relu(
-                        pred_d - loss_cfg.wrong_barrier_thresh
-                    )
-                l_wrong = (per_key_wrong * wrong_mask.float()).sum(dim=-1).mean()
-            else:
-                l_wrong = pred_d[wrong_mask].pow(2).mean()
-        else:
-            l_wrong = torch.tensor(0.0, device=device)
-
         sv_mask = target_svel[:, h] > loss_cfg.strike_vel_target_thresh
+
+        if loss_cfg.use_acoustic_probes and "local_ringing_logits" in probes and "local_onset_logits" in probes:
+            ring_logits = probes["local_ringing_logits"]
+            on_logits = probes["local_onset_logits"]
+            if torch.any(hit_mask):
+                l_hit = F.binary_cross_entropy_with_logits(
+                    ring_logits[hit_mask], torch.ones_like(ring_logits[hit_mask])
+                )
+            else:
+                l_hit = torch.tensor(0.0, device=device)
+
+            if torch.any(wrong_mask):
+                per_key_ring_off = F.binary_cross_entropy_with_logits(
+                    ring_logits, torch.zeros_like(ring_logits), reduction="none"
+                )
+                l_wrong = (per_key_ring_off * wrong_mask.float()).sum(dim=-1).mean()
+            else:
+                l_wrong = torch.tensor(0.0, device=device)
+
+            if loss_cfg.w_onset_hit > 0.0 and torch.any(sv_mask):
+                l_on_hit = F.binary_cross_entropy_with_logits(
+                    on_logits[sv_mask], torch.ones_like(on_logits[sv_mask])
+                )
+            else:
+                l_on_hit = torch.tensor(0.0, device=device)
+
+            no_onset_mask = (~sv_mask) & (lead < 0.5)
+            if loss_cfg.w_onset_false > 0.0 and torch.any(no_onset_mask):
+                per_key_no_on = F.binary_cross_entropy_with_logits(
+                    on_logits, torch.zeros_like(on_logits), reduction="none"
+                )
+                l_on_false = (per_key_no_on * no_onset_mask.float()).sum(dim=-1).mean()
+            else:
+                l_on_false = torch.tensor(0.0, device=device)
+        else:
+            if torch.any(hit_mask):
+                l_hit = F.relu(loss_cfg.target_press_depth - pred_d[hit_mask]).pow(2).mean()
+            else:
+                l_hit = torch.tensor(0.0, device=device)
+
+            if torch.any(wrong_mask):
+                if loss_cfg.wrong_key_sum:
+                    per_key_wrong = pred_d.pow(2)
+                    if loss_cfg.wrong_barrier_weight > 0.0:
+                        per_key_wrong = per_key_wrong + loss_cfg.wrong_barrier_weight * F.relu(
+                            pred_d - loss_cfg.wrong_barrier_thresh
+                        )
+                    l_wrong = (per_key_wrong * wrong_mask.float()).sum(dim=-1).mean()
+                else:
+                    l_wrong = pred_d[wrong_mask].pow(2).mean()
+            else:
+                l_wrong = torch.tensor(0.0, device=device)
+            l_on_hit = torch.tensor(0.0, device=device)
+            l_on_false = torch.tensor(0.0, device=device)
+
         if torch.any(sv_mask):
             l_svel = F.smooth_l1_loss(
                 probes["local_strike_vel"][sv_mask],
@@ -496,14 +625,14 @@ def compute_imagination_loss(
         else:
             l_svel = torch.tensor(0.0, device=device)
 
-        # Hold-phase key velocity damping (prevents 0.56 <-> 0.34 spring bounce retriggers)
+        # Hold-phase key velocity damping
         hold_steady_mask = hit_mask & (~sv_mask)
         if loss_cfg.w_hold_vel > 0.0 and torch.any(hold_steady_mask):
             l_hold_vel = probes["local_key_vels"][hold_steady_mask].pow(2).mean()
         else:
             l_hold_vel = torch.tensor(0.0, device=device)
 
-        # Wrist alignment: sound-first deadzone (zero attractor when target is inside natural hand span)
+        # Wrist alignment: out-of-span deadzone (zero attractor when target is inside natural hand span)
         tdx_h = target_dx[:, h]
         if loss_cfg.wrist_deadzone_dx > 0.0:
             excess_dx = torch.sign(tdx_h) * F.relu(tdx_h.abs() - loss_cfg.wrist_deadzone_dx)
@@ -526,6 +655,8 @@ def compute_imagination_loss(
 
         l_hit_acc = l_hit_acc + w * l_hit
         l_wrong_acc = l_wrong_acc + w * l_wrong
+        l_onset_hit_acc = l_onset_hit_acc + w * l_on_hit
+        l_onset_false_acc = l_onset_false_acc + w * l_on_false
         l_svel_acc = l_svel_acc + w * l_svel
         l_hold_vel_acc = l_hold_vel_acc + w * l_hold_vel
         l_wrist_acc = l_wrist_acc + w * l_wrist
@@ -537,6 +668,8 @@ def compute_imagination_loss(
     inv_h = 1.0 / float(horizon)
     l_hit_m = l_hit_acc * inv_h
     l_wrong_m = l_wrong_acc * inv_h
+    l_onset_hit_m = l_onset_hit_acc * inv_h
+    l_onset_false_m = l_onset_false_acc * inv_h
     l_svel_m = l_svel_acc * inv_h
     l_hold_vel_m = l_hold_vel_acc * inv_h
     l_wrist_m = l_wrist_acc * inv_h
@@ -548,6 +681,8 @@ def compute_imagination_loss(
     total = (
         loss_cfg.w_hit * l_hit_m
         + loss_cfg.w_wrong * l_wrong_m
+        + loss_cfg.w_onset_hit * l_onset_hit_m
+        + loss_cfg.w_onset_false * l_onset_false_m
         + loss_cfg.w_strike_vel * l_svel_m
         + loss_cfg.w_hold_vel * l_hold_vel_m
         + loss_cfg.w_wrist_align * l_wrist_m
@@ -561,6 +696,8 @@ def compute_imagination_loss(
         "total": float(total.item()),
         "hit": float(l_hit_m.item()),
         "wrong": float(l_wrong_m.item()),
+        "on_hit": float(l_onset_hit_m.item()),
+        "on_false": float(l_onset_false_m.item()),
         "svel": float(l_svel_m.item()),
         "wrist": float(l_wrist_m.item()),
         "col": float(l_col_m.item()),
@@ -670,10 +807,13 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
         sw = cfg.dyna.wm_window_stride
         lo = env.obs_layout
         fscale = env_cfg.obs_norm.force_scale_n
-        wo0, wof, wac, wd, wkv, wsv, wtip, wf, wd0, wkv0, wtip0, wf0 = [], [], [], [], [], [], [], [], [], [], [], []
+        wo0, wof, wac, wd, wkv, wsv, wtip, wf, won, wrg = [], [], [], [], [], [], [], [], [], []
+        wd0, wkv0, wtip0, wf0, wrg0 = [], [], [], [], []
 
         def _append_wm_episodes(src: dict[str, np.ndarray], ep_indices: list[int]) -> None:
             src_t1 = src["obs"].shape[1]
+            has_on = "local_onset" in src
+            has_rg = "local_ringing" in src
             for e in ep_indices:
                 for t0 in range(0, src_t1 - 1 - hw, sw):
                     o0_r = src["obs"][e, t0]
@@ -683,13 +823,17 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                     wac.append(src["actions"][e, t0 : t0 + hw])
                     wd.append(of_r[:, lo.local_depths])
                     wkv.append(of_r[:, lo.local_key_vels])
-                    wsv.append(src["local_strike_vel"][e, t0 + 1 : t0 + 1 + hw])
+                    sv_seq = src["local_strike_vel"][e, t0 + 1 : t0 + 1 + hw]
+                    wsv.append(sv_seq)
                     wtip.append(src["tip_pos_rel"][e, t0 + 1 : t0 + 1 + hw])
                     wf.append(np.clip(src["forces"][e, t0 + 1 : t0 + 1 + hw] / fscale, 0.0, 1.0))
+                    won.append(src["local_onset"][e, t0 + 1 : t0 + 1 + hw] if has_on else (sv_seq > 0.01).astype(np.float32))
+                    wrg.append(src["local_ringing"][e, t0 + 1 : t0 + 1 + hw] if has_rg else of_r[:, lo.local_pressed].astype(np.float32))
                     wd0.append(o0_r[lo.local_depths])
                     wkv0.append(o0_r[lo.local_key_vels])
                     wtip0.append(src["tip_pos_rel"][e, t0])
                     wf0.append(np.clip(src["forces"][e, t0] / fscale, 0.0, 1.0))
+                    wrg0.append(src["local_ringing"][e, t0] if has_rg else o0_r[lo.local_pressed].astype(np.float32))
 
         _append_wm_episodes(replay, list(range(n_ep)))
         if stage_a_data is not None:
@@ -707,19 +851,31 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
             torch.from_numpy(np.stack(wsv, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(wtip, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(wf, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(won, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(wrg, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(wd0, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(wkv0, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(wtip0, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(wf0, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(wrg0, axis=0).astype(np.float32)),
         )
         wm_loader = DataLoader(wm_ds, batch_size=cfg.dyna.wm_batch_size, shuffle=True, drop_last=True)
         wm.train()
         wm_loss_val = 0.0
         for _ in range(cfg.dyna.wm_epochs_per_round):
             for batch in wm_loader:
-                o0, of, ac, td, tkv, tsv, ttip, tf, d0, kv0, tip0, f0 = [x.to(dev) for x in batch]
-                h0_t = {"local_depths": d0, "local_key_vels": kv0, "tip_pos_rel": tip0, "forces_norm": f0}
-                loss, _ = compute_wm_loss(wm, o0, of, ac, td, tkv, tsv, ttip, tf, wm_cfg.loss, h0_targets=h0_t)
+                o0, of, ac, td, tkv, tsv, ttip, tf, ton, trg, d0, kv0, tip0, f0, rg0 = [x.to(dev) for x in batch]
+                h0_t = {
+                    "local_depths": d0,
+                    "local_key_vels": kv0,
+                    "tip_pos_rel": tip0,
+                    "forces_norm": f0,
+                    "local_ringing": rg0,
+                }
+                loss, _ = compute_wm_loss(
+                    wm, o0, of, ac, td, tkv, tsv, ttip, tf, wm_cfg.loss,
+                    h0_targets=h0_t, true_onset=ton, true_ringing=trg,
+                )
                 opt_wm.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(wm.parameters(), cfg.dyna.grad_clip_norm)
@@ -775,7 +931,7 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                         hs_cnt += 1
                 hs_loss_val = hs_sum / max(1, hs_cnt)
 
-        # 1c. Train Twin-Q Latent Critic on exact real MuJoCo rewards (zero WM blur)
+        # 1c. Train Twin-Q Latent Critic on exact real MuJoCo rewards (Symlog Two-Hot when distributional)
         critic_loss_val = 0.0
         if critic is not None and opt_critic is not None:
             o_t = (replay["obs"][:, :-1].reshape(-1, env.obs_dim) - obs_mean) / obs_std
@@ -783,6 +939,8 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
             tx_tp1 = replay["obs"][:, 1:, lo.tip_x_rel].reshape(-1, 5) / x_scale
             g_t = replay["goals"][:, :-1].reshape(-1, env_cfg.goal_horizon.max_events, cfg.policy.goal_dim)
             g_tp1 = replay["goals"][:, 1:].reshape(-1, env_cfg.goal_horizon.max_events, cfg.policy.goal_dim)
+            h_t = replay["heard_sounds"][:, :-1].reshape(-1, env_cfg.heard_sound.max_events, cfg.policy.goal_dim)
+            h_tp1 = replay["heard_sounds"][:, 1:].reshape(-1, env_cfg.heard_sound.max_events, cfg.policy.goal_dim)
             a_t = replay["actions"].reshape(-1, env.act_dim)
             r_t = replay["rewards"].reshape(-1)
 
@@ -792,6 +950,8 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                 torch.from_numpy(tx_tp1.astype(np.float32)),
                 torch.from_numpy(g_t.astype(np.float32)),
                 torch.from_numpy(g_tp1.astype(np.float32)),
+                torch.from_numpy(h_t.astype(np.float32)),
+                torch.from_numpy(h_tp1.astype(np.float32)),
                 torch.from_numpy(a_t.astype(np.float32)),
                 torch.from_numpy(r_t.astype(np.float32)),
             )
@@ -801,18 +961,19 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
             critic.train()
             c_sum, c_cnt = 0.0, 0
             for _ in range(cfg.critic.epochs_per_round):
-                for ob0, ob1, tx1, gl0, gl1, act0, rew0 in c_loader:
+                for ob0, ob1, tx1, gl0, gl1, hs0, hs1, act0, rew0 in c_loader:
                     ob0, ob1, tx1 = ob0.to(dev), ob1.to(dev), tx1.to(dev)
-                    gl0, gl1, act0, rew0 = gl0.to(dev), gl1.to(dev), act0.to(dev), rew0.to(dev)
+                    gl0, gl1, hs0, hs1 = gl0.to(dev), gl1.to(dev), hs0.to(dev), hs1.to(dev)
+                    act0, rew0 = act0.to(dev), rew0.to(dev)
                     with torch.no_grad():
                         z0_c = wm.encode(ob0)
                         z1_c = wm.encode(ob1)
                         tx1_arg = tx1 if policy.use_pairwise_geom else None
-                        a1_c, _ = policy.forward_with_state(z1_c, gl1, None, tip_x_norm=tx1_arg)
-                        q_next = critic.target_min_q(z1_c, gl1, a1_c)
+                        hs1_pol = hs1 if policy.use_heard_sound else None
+                        a1_c, _ = policy.forward_with_state(z1_c, gl1, None, tip_x_norm=tx1_arg, heard_sound=hs1_pol)
+                        q_next = critic.target_min_q(z1_c, gl1, a1_c, heard_sound=hs1)
                         y_tgt = rew0 + cfg.critic.gamma * q_next
-                    q1_v, q2_v = critic(z0_c, gl0, act0)
-                    loss_c = F.smooth_l1_loss(q1_v, y_tgt) + F.smooth_l1_loss(q2_v, y_tgt)
+                    loss_c = critic.compute_loss(z0_c, gl0, act0, y_tgt, heard_sound=hs0)
                     opt_critic.zero_grad()
                     loss_c.backward()
                     torch.nn.utils.clip_grad_norm_(critic.parameters(), cfg.dyna.grad_clip_norm)
@@ -826,15 +987,18 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
         hi = cfg.dyna.imag_horizon
         si = cfg.dyna.imag_window_stride
         k_hist = cfg.policy.history_warmup_steps if cfg.policy.use_gru else 0
-        io0, itx0, ipa0, ig, itd, ild, itsv, itdx = [], [], [], [], [], [], [], []
-        ih_obs, ih_tx, ih_g = [], [], []
+        io0, itx0, ikx0, ikb0, ipa0, ig, ihs0, itd, ild, itsv, itdx = [], [], [], [], [], [], [], [], [], [], []
+        ih_obs, ih_tx, ih_g, ih_hs = [], [], [], []
         for e in range(n_ep):
             for t0 in range(k_hist, t_plus_1 - 1 - hi, si):
                 o0_r = replay["obs"][e, t0]
                 io0.append((o0_r - obs_mean) / obs_std)
                 itx0.append(o0_r[lo.tip_x_rel] / x_scale)
+                ikx0.append(o0_r[lo.local_key_x_rel] / x_scale)
+                ikb0.append(o0_r[lo.local_key_is_black])
                 ipa0.append(replay["actions"][e, t0 - 1] if t0 > 0 else np.zeros(env.act_dim, dtype=np.float32))
                 ig.append(replay["goals"][e, t0 : t0 + hi])
+                ihs0.append(replay["heard_sounds"][e, t0])
                 itd.append(replay["target_depths"][e, t0 : t0 + hi])
                 ild.append(replay["onset_lead"][e, t0 : t0 + hi])
                 itsv.append(replay["target_strike_vel"][e, t0 : t0 + hi])
@@ -844,12 +1008,16 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                     ih_obs.append((h_raw - obs_mean) / obs_std)
                     ih_tx.append(h_raw[:, lo.tip_x_rel] / x_scale)
                     ih_g.append(replay["goals"][e, t0 - k_hist : t0])
+                    ih_hs.append(replay["heard_sounds"][e, t0 - k_hist : t0])
 
         tensors = [
             torch.from_numpy(np.stack(io0, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(itx0, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(ikx0, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(ikb0, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(ipa0, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(ig, axis=0).astype(np.float32)),
+            torch.from_numpy(np.stack(ihs0, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(itd, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(ild, axis=0).astype(np.float32)),
             torch.from_numpy(np.stack(itsv, axis=0).astype(np.float32)),
@@ -859,6 +1027,7 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
             tensors.append(torch.from_numpy(np.stack(ih_obs, axis=0).astype(np.float32)))
             tensors.append(torch.from_numpy(np.stack(ih_tx, axis=0).astype(np.float32)))
             tensors.append(torch.from_numpy(np.stack(ih_g, axis=0).astype(np.float32)))
+            tensors.append(torch.from_numpy(np.stack(ih_hs, axis=0).astype(np.float32)))
 
         imag_ds = TensorDataset(*tensors)
         imag_loader = DataLoader(imag_ds, batch_size=cfg.dyna.imag_batch_size, shuffle=True, drop_last=True)
@@ -873,26 +1042,34 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
         policy.train()
         agg_im: dict[str, float] = {}
         n_im = 0
+        use_critic_for_actor = (
+            critic is not None and cfg.critic.w_policy_q > 0.0 and r > cfg.critic.warmup_rounds
+        )
         for _ in range(cfg.dyna.imag_epochs_per_round):
             for batch in imag_loader:
                 batch_dev = [x.to(dev) for x in batch]
-                o0, tx0, pa0, gs, td, ld, tsv, tdx = batch_dev[:8]
-                h_obs = batch_dev[8] if k_hist > 0 else None
-                h_tx = batch_dev[9] if k_hist > 0 else None
-                h_g = batch_dev[10] if k_hist > 0 else None
+                o0, tx0, kx0, kb0, pa0, gs, hs0, td, ld, tsv, tdx = batch_dev[:11]
+                h_obs = batch_dev[11] if k_hist > 0 else None
+                h_tx = batch_dev[12] if k_hist > 0 else None
+                h_g = batch_dev[13] if k_hist > 0 else None
+                h_hs = batch_dev[14] if k_hist > 0 else None
                 loss, st = compute_imagination_loss(
                     wm, policy, o0, gs, td, ld, tsv, tdx, cfg.imag_loss,
                     prev_act0=pa0, hist_obs_norm=h_obs, hist_goals=h_g,
                     key_rel_x_scale_m=x_scale, tip_x_norm0=tx0, hist_tip_x_norm=h_tx,
                     rest_act_norm=rest_act_norm_t,
+                    heard0=hs0, hist_heard=h_hs,
+                    local_key_x_norm0=kx0, local_key_is_black0=kb0,
                 )
-                if critic is not None and cfg.critic.w_policy_q > 0.0:
+                if use_critic_for_actor:
+                    assert critic is not None
                     with torch.no_grad():
                         z0_q = wm.encode(o0)
                     tx0_arg = tx0 if policy.use_pairwise_geom else None
-                    a0_q, _ = policy.forward_with_state(z0_q, gs[:, 0], None, tip_x_norm=tx0_arg)
-                    q1_p, q2_p = critic(z0_q, gs[:, 0], a0_q)
-                    q_loss = -torch.minimum(q1_p, q2_p).mean()
+                    hs0_pol = hs0 if policy.use_heard_sound else None
+                    a0_q, _ = policy.forward_with_state(z0_q, gs[:, 0], None, tip_x_norm=tx0_arg, heard_sound=hs0_pol)
+                    q_pol = critic.forward_policy_value(z0_q, gs[:, 0], a0_q, heard_sound=hs0)
+                    q_loss = -q_pol.mean()
                     loss = loss + cfg.critic.w_policy_q * q_loss
                     st["q_val"] = float(-q_loss.item())
                 opt_pol.zero_grad()
@@ -909,14 +1086,16 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
         if critic is not None:
             for p in critic.parameters():
                 p.requires_grad = True
-            for m in (critic.target_goal_proj, critic.target_q1, critic.target_q2):
-                for p in m.parameters():
-                    p.requires_grad = False
+            for m in (critic.target_goal_proj, critic.target_heard_proj, critic.target_q1, critic.target_q2):
+                if m is not None:
+                    for p in m.parameters():
+                        p.requires_grad = False
 
         im_m = {k: round(v / max(1, n_im), 4) for k, v in agg_im.items()}
         q_str = f" q_loss={critic_loss_val:.3f} q={im_m.get('q_val', 0.0):.2f}" if critic is not None else ""
+        rew_str = f" r_mean={float(batch_data['rewards'].mean()):.3f}" if cfg.listening_reward_config_path else ""
         print(
-            f"  round {r:02d}/{cfg.dyna.rounds} | wm={wm_loss_val:.3f} hs={hs_loss_val:.4f}{q_str} "
+            f"  round {r:02d}/{cfg.dyna.rounds} | wm={wm_loss_val:.3f} hs={hs_loss_val:.4f}{q_str}{rew_str} "
             f"imag={im_m['total']:.3f} (hit={im_m['hit']:.3f} wrong={im_m['wrong']:.3f} "
             f"svel={im_m['svel']:.3f} col={im_m['col']:.3f})"
         )
@@ -930,21 +1109,31 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
             pol_eval.eval()
 
             eval_steps_per_ep = int(round(eval_cfg.episode_duration_sec * env.control_hz))
+            tracker = ObsAcousticTracker(env_cfg, lo) if pol_eval.use_heard_sound else None
             eval_state: dict[str, Any] = {"step": 0, "hidden": None}
 
             @torch.no_grad()
             def _act_fn(obs_np: np.ndarray, goal_np: np.ndarray) -> np.ndarray:
                 if eval_state["step"] % eval_steps_per_ep == 0:
                     eval_state["hidden"] = pol_eval.init_hidden(1, torch.device("cpu"))
+                    if tracker is not None:
+                        tracker.reset()
                 on = torch.from_numpy(((obs_np - obs_mean) / obs_std).astype(np.float32)).unsqueeze(0)
                 gt = torch.from_numpy(goal_np.astype(np.float32)).unsqueeze(0)
+                hs_t = (
+                    torch.from_numpy(tracker.step_and_encode(obs_np)).unsqueeze(0)
+                    if tracker is not None
+                    else None
+                )
                 z_e = wm_eval.encode(on)
                 tx_n = (
                     torch.from_numpy((obs_np[lo.tip_x_rel] / x_scale).astype(np.float32)).unsqueeze(0)
                     if pol_eval.use_pairwise_geom
                     else None
                 )
-                act_t, next_h = pol_eval.forward_with_state(z_e, gt, eval_state["hidden"], tip_x_norm=tx_n)
+                act_t, next_h = pol_eval.forward_with_state(
+                    z_e, gt, eval_state["hidden"], tip_x_norm=tx_n, heard_sound=hs_t
+                )
                 eval_state["hidden"] = next_h
                 eval_state["step"] += 1
                 return act_t.squeeze(0).numpy()

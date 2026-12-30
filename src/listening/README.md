@@ -10,4 +10,5 @@
 ## 入口文件说明
 - `config.py`：`ListeningRewardConfig` 与 YAML 加载器。
 - `reward.py`：`compute_reach_potential()` 与 `compute_listening_reward()`。
-- `__init__.py`：对外统一导出听觉回报符号。
+- `tracker.py`：`ObsAcousticTracker`（从在线 Markov 观测实时重建对称 `HeardSound` 张量）。
+- `__init__.py`：对外统一导出听觉回报与追踪符号。
