@@ -67,12 +67,12 @@ def test_stochastic_policy_chunk_eval_and_value_net() -> None:
 
 
 def test_ppo_reward_config_precontact_and_crossing() -> None:
-    cfg = load_listening_reward_config("configs/listening/reward_ppo.yaml")
+    cfg = load_listening_reward_config("configs/listening/reward_ppo_v2.yaml")
     assert cfg.w_extra_onset > cfg.w_onset
     assert cfg.w_precontact_wrong > 0.0
     assert cfg.w_crossing > 0.0
 
-    ppo_cfg = load_ppo_config("configs/controller/ppo_w01_listening.yaml")
+    ppo_cfg = load_ppo_config("configs/controller/ppo_w01_wm02_listening.yaml")
     assert ppo_cfg.iterations > 0 and ppo_cfg.chunk_len == 25
 
     env_cfg = load_env_config("configs/env/piano88_bio22_listening.yaml")
