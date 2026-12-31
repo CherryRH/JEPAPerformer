@@ -6,7 +6,7 @@ corpus_config_path: "configs/data/midi_corpus.yaml"
 song_eval_config_path: "configs/eval/songs.yaml"
 listening_reward_config_path: "configs/listening/reward_base.yaml"
 controller_config_path: "configs/controller/exec_w01_ctrl08_wm02_dyna.yaml"
-controller_checkpoint_path: "checkpoints/w01_ppo04_wm02_hold_game/controller.pt"
+controller_checkpoint_path: "checkpoints/w01_ablate_unfrozen/controller.pt"
 checkpoints_root: "checkpoints"
 web_dist_dir: "web/dist"
 
