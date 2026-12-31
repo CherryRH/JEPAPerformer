@@ -1,0 +1,49 @@
+# Continuous Rhythm-Game Hold-Note Judgement Reward (Listening-First RL v3)
+# Every KeyStrokeCommand follows a strict one-way lifecycle:
+#   PENDING -> HOLDING -> COMPLETED (clean tail release inside +-tail_tol, zero overhang cliff)
+#                      -> RELEASED  (early release keeps proportional hold credit, immediately consumed)
+#                      -> OVERHANG  (held past end + tail_tol, penalized per step)
+#   PENDING -> MISSED   (passes onset + head_tol unplayed -> explicit -w_miss penalty!)
+# Re-pressing a consumed/RELEASED key is penalized as -w_extra_onset. Dense combo streak + 4-note
+# phrase bonus + episode Full Combo bonus drive high recall AND ultra-low false strikes simultaneously.
+
+use_hold_game_judge: true
+
+# Continuous head & tail judgement windows
+onset_tol_sec: 0.065
+head_tol_sec: 0.065
+head_min_score: 0.45
+tail_tol_sec: 0.070
+tail_max_dur_frac: 0.45
+tail_min_score: 0.45
+
+# Strictly ordered payoff: Clean Hold (~+9.5) >> Early Release (~+5.2) > Dirty (~+3.0) >> Miss (-3.2)
+w_head: 4.0
+w_vel_err: 0.7
+w_hold: 2.6
+w_tail: 2.0
+w_miss: 3.2
+w_extra_onset: 3.6
+w_overhang_step: 1.6
+w_precontact_wrong: 0.30
+precontact_lead_sec: 0.05
+
+# Combo streak, 4-note clean phrase clear, and episode Full Combo bonus
+w_combo_step: 0.8
+combo_cap: 8
+phrase_combo_len: 4
+w_phrase_bonus: 2.5
+w_full_combo_bonus: 12.0
+fc_min_notes: 3
+
+# Principle 2: Potential-based out-of-span macro-reach shaping (0 inside natural hand span)
+w_reach: 1.2
+reach_gamma: 0.96
+reach_half_span_m: 0.055
+reach_scale_m: 0.1652
+
+# Principle 3: Lightweight macro biomechanical smoothness & anti-crossing
+w_smooth: 0.25
+w_rest_effort: 0.06
+w_crossing: 0.65
+min_tip_sep_m: 0.014
