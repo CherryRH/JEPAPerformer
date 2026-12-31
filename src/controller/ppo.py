@@ -53,6 +53,7 @@ class PPOConfig:
     max_action_std: float
     gamma: float
     gae_lambda: float
+    reward_scale: float
     clip_eps: float
     vf_clip_eps: float
     ppo_epochs: int
@@ -104,6 +105,7 @@ def load_ppo_config(path: str | Path) -> PPOConfig:
         max_action_std=float(o["max_action_std"]),
         gamma=float(o["gamma"]),
         gae_lambda=float(o["gae_lambda"]),
+        reward_scale=float(o.get("reward_scale", 1.0)),
         clip_eps=float(o["clip_eps"]),
         vf_clip_eps=float(o["vf_clip_eps"]),
         ppo_epochs=int(o["ppo_epochs"]),
@@ -698,7 +700,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                 z_all = z_cat.reshape(n_ep, t_len + 1, n_tokens, wm_cfg.model.d_token)
                 v_all_np = torch.cat(v_parts, dim=0).reshape(n_ep, t_len + 1).cpu().numpy()
 
-            adv_np, ret_np = compute_gae(rewards, v_all_np, cfg.gamma, cfg.gae_lambda)
+            adv_np, ret_np = compute_gae(rewards * cfg.reward_scale, v_all_np, cfg.gamma, cfg.gae_lambda)
             adv_norm = (adv_np - adv_np.mean()) / (adv_np.std() + 1e-8)
 
             # Reshape into (N * C, chunk_len, ...) tensors on GPU
@@ -736,25 +738,23 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
             # PPO Minibatch Epochs
             actor.train()
             value_net.train()
-            pol_loss_acc, vf_loss_acc, kl_acc, ref_kl_acc, ent_acc, n_upd = 0.0, 0.0, 0.0, 0.0, 0.0, 0
+            pol_loss_acc, vf_loss_acc, kl_acc, ref_kl_acc, ent_acc, n_upd, n_pol_upd = 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0
             warmup_only = it <= cfg.value_warmup_iters
             stop_early = False
+            n_epochs_run = max(cfg.ppo_epochs, 6) if warmup_only else cfg.ppo_epochs
 
-            for _ep in range(cfg.ppo_epochs):
+            for _ep in range(n_epochs_run):
                 perm = torch.randperm(total_c, device=dev)
                 for s_i in range(0, total_c, cfg.batch_chunks):
                     idx = perm[s_i : s_i + cfg.batch_chunks]
                     if len(idx) < 4:
                         continue
-                    # Value update
+                    # Value update (smooth Huber loss avoids clipping lockup on high-variance acoustic returns)
                     zv = z_c[idx].reshape(-1, n_tokens, wm_cfg.model.d_token)
                     gv = g_c[idx].reshape(-1, g_c.shape[2], GOAL_FEATURE_DIM)
                     hv = h_c[idx].reshape(-1, h_c.shape[2], GOAL_FEATURE_DIM)
                     v_pred = value_net(zv, gv, hv).reshape(len(idx), cfg.chunk_len)
-                    v_clipped = old_v_c[idx] + torch.clamp(v_pred - old_v_c[idx], -cfg.vf_clip_eps, cfg.vf_clip_eps)
-                    vf_l1 = (v_pred - ret_c[idx]).pow(2)
-                    vf_l2 = (v_clipped - ret_c[idx]).pow(2)
-                    vf_loss = 0.5 * torch.maximum(vf_l1, vf_l2).mean()
+                    vf_loss = F.smooth_l1_loss(v_pred, ret_c[idx], beta=1.0)
 
                     opt_value.zero_grad()
                     vf_loss.backward()
@@ -766,10 +766,11 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                         new_logp, ent, new_mu = actor.evaluate_chunk(
                             z_c[idx], g_c[idx], h_c[idx], tx_c[idx], h0_c[idx], as_c[idx]
                         )
-                        log_ratio = new_logp - olp_c[idx]
+                        log_ratio = torch.clamp(new_logp - olp_c[idx], -10.0, 10.0)
                         ratio = torch.exp(log_ratio)
-                        approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
-                        if cfg.target_kl > 0.0 and approx_kl > cfg.target_kl * 1.5:
+                        # Per-dimension KL makes target_kl invariant to 22-DoF action dimensionality
+                        approx_kl_dim = float(((ratio - 1.0) - log_ratio).mean().item()) / float(env.act_dim)
+                        if cfg.target_kl > 0.0 and approx_kl_dim > cfg.target_kl * 1.5:
                             stop_early = True
                             break
 
@@ -788,14 +789,16 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                         opt_actor.step()
 
                         pol_loss_acc += float(p_loss.item())
-                        kl_acc += approx_kl
+                        kl_acc += approx_kl_dim
                         ref_kl_acc += float(ref_pen.item())
                         ent_acc += float(ent_mean.item())
+                        n_pol_upd += 1
                     n_upd += 1
                 if stop_early:
                     break
 
             n_u = max(1, n_upd)
+            n_pu = max(1, n_pol_upd)
             rec_r = st["matched"] / float(max(1, st["total_cmds"]))
             ext_r = st["extra"] / float(max(1, st["total_cmds"]))
             blk_r = st["black_fp"] / float(max(1, st["total_cmds"]))
@@ -804,7 +807,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
             rs_mean = st["r_sound_sum"] / float(max(1, st["tot_steps"]))
             std_mean = float(actor.get_std().mean().item())
 
-            tag = "V-WARM" if warmup_only else f"kl={kl_acc/n_u:.4f}"
+            tag = "V-WARM" if warmup_only else f"kl/d={kl_acc/n_pu:.4f} u={n_pol_upd}"
             print(
                 f"  iter {it:02d}/{cfg.iterations} | r={r_mean:+.3f} (rs={rs_mean:+.3f}) | "
                 f"Rec={rec_r:.3f} Ext={ext_r:.3f} Blk={blk_r:.3f} Cross={crs_r*100:.1f}% | "
