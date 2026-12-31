@@ -1155,7 +1155,7 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                     local_key_x_norm0=kx0, local_key_is_black0=kb0,
                     critic=critic if use_critic_for_actor else None,
                     w_policy_q=cfg.critic.w_policy_q if use_critic_for_actor else 0.0,
-                    key_on_threshold=env_cfg.keyboard.key_on_threshold,
+                    key_on_threshold=env_cfg.events.note_on_depth,
                 )
                 opt_pol.zero_grad()
                 loss.backward()
