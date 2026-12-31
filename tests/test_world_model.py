@@ -80,3 +80,46 @@ def test_mlp_and_token_world_models_forward_backward_and_eval() -> None:
         assert report["erank"] > 1.0
         assert "h1" in report["per_horizon"] and "h20" in report["per_horizon"]
         assert report["discriminability"]["octave_equiv_l2"] < 1e-4
+
+
+def test_geom_precision_world_model_octave_equivariance_and_loss() -> None:
+    import numpy as np
+    import torch
+    from src.env import Piano88Bio22Env, load_env_config
+    from src.world_model.config import load_world_model_config
+    from src.world_model.losses import compute_wm_loss
+    from src.world_model.models import build_world_model
+
+    wm_cfg = load_world_model_config("configs/world_model/wm_token_precision.yaml")
+    env_cfg = load_env_config(wm_cfg.env_config_path)
+    env = Piano88Bio22Env(cfg=env_cfg)
+    model = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)
+
+    obs_mean = np.zeros(env.obs_dim, dtype=np.float32)
+    obs_std = np.ones(env.obs_dim, dtype=np.float32)
+    model.set_obs_norm(obs_mean, obs_std)
+    model.eval()
+
+    # Exact octave translation equivariance under geometric Finger<->Key attention bias
+    o1 = torch.from_numpy(env.reset(initial_wrist_x=env.midi_to_key[48].x)).unsqueeze(0)
+    o2 = torch.from_numpy(env.reset(initial_wrist_x=env.midi_to_key[72].x)).unsqueeze(0)
+    with torch.no_grad():
+        z1 = model.pool_latent(model.encode(o1))
+        z2 = model.pool_latent(model.encode(o2))
+    assert float(torch.norm(z1 - z2).item()) < 1e-4
+
+    # Forward + rollout + millimeter tip_pos/tip_sep loss gradient flow
+    model.train()
+    bsz, horizon = 4, 3
+    o0 = torch.randn(bsz, env.obs_dim)
+    of = torch.randn(bsz, horizon, env.obs_dim)
+    ac = torch.randn(bsz, horizon, env.act_dim).clamp(-1.0, 1.0)
+    td = torch.rand(bsz, horizon, env_cfg.keyboard.local_key_window)
+    tkv = torch.randn(bsz, horizon, env_cfg.keyboard.local_key_window)
+    tsv = torch.zeros(bsz, horizon, env_cfg.keyboard.local_key_window)
+    ttip = torch.randn(bsz, horizon, 5, 3) * 0.05
+    tf = torch.rand(bsz, horizon, 5)
+    loss, stats = compute_wm_loss(model, o0, of, ac, td, tkv, tsv, ttip, tf, wm_cfg.loss)
+    assert torch.isfinite(loss) and stats["tip_sep"] >= 0.0
+    loss.backward()
+    assert model.encoder.fk_bias_mlp[0].weight.grad is not None

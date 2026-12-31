@@ -117,6 +117,7 @@ class MonolithicMLPJEPA(BaseEmbodiedWorldModel):
 class _PreLNTransformerBlock(nn.Module):
     def __init__(self, d_model: int, n_heads: int, ffn_mult: int, dropout: float) -> None:
         super().__init__()
+        self.n_heads = n_heads
         self.norm1 = nn.LayerNorm(d_model)
         self.attn = nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
         self.norm2 = nn.LayerNorm(d_model)
@@ -126,9 +127,9 @@ class _PreLNTransformerBlock(nn.Module):
             nn.Linear(d_model * ffn_mult, d_model),
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, attn_bias: torch.Tensor | None = None) -> torch.Tensor:
         h = self.norm1(x)
-        attn_out, _ = self.attn(h, h, h, need_weights=False)
+        attn_out, _ = self.attn(h, h, h, attn_mask=attn_bias, need_weights=False)
         x = x + attn_out
         x = x + self.ffn(self.norm2(x))
         return x
@@ -137,11 +138,27 @@ class _PreLNTransformerBlock(nn.Module):
 class _FactorizedEntityEncoder(nn.Module):
     """Factorize raw Markov obs into instrument-agnostic Self-Body tokens + Local Instrument Field tokens."""
 
-    def __init__(self, layout: ObsLayout, local_keys: int, d_token: int, n_heads: int, n_layers: int, ffn_mult: int, dropout: float) -> None:
+    def __init__(
+        self,
+        layout: ObsLayout,
+        local_keys: int,
+        d_token: int,
+        n_heads: int,
+        n_layers: int,
+        ffn_mult: int,
+        dropout: float,
+        use_geom_bias: bool = False,
+        white_pitch_m: float = 0.0236,
+        geom_scale_m: float = 0.05,
+    ) -> None:
         super().__init__()
         self.layout = layout
         self.local_keys = local_keys
         self.n_tokens = 1 + 5 + local_keys
+        self.n_heads = n_heads
+        self.use_geom_bias = bool(use_geom_bias)
+        self.white_pitch_m = float(white_pitch_m)
+        self.geom_scale_m = float(geom_scale_m)
 
         # Self-Body: Wrist (5 q + 5 v + 5 prev_act = 15D)
         self.wrist_proj = nn.Sequential(nn.Linear(15, d_token), nn.LayerNorm(d_token), nn.SiLU(), nn.Linear(d_token, d_token))
@@ -154,9 +171,51 @@ class _FactorizedEntityEncoder(nn.Module):
         # Keyboard Contact-Element Field: per-key [key_x_rel, is_black, depth, key_vel, pressed] -> 5D
         self.key_shared = nn.Sequential(nn.Linear(5, d_token), nn.LayerNorm(d_token), nn.SiLU(), nn.Linear(d_token, d_token))
 
+        if self.use_geom_bias:
+            self.register_buffer("obs_mean", torch.zeros(layout.obs_dim, dtype=torch.float32))
+            self.register_buffer("obs_std", torch.ones(layout.obs_dim, dtype=torch.float32))
+            # Finger <-> Key exact 3D geometric spatial spotlight (6D -> n_heads)
+            self.fk_bias_mlp = nn.Sequential(nn.Linear(6, 32), nn.SiLU(), nn.Linear(32, n_heads))
+            self.kf_bias_mlp = nn.Sequential(nn.Linear(6, 32), nn.SiLU(), nn.Linear(32, n_heads))
+            # Finger <-> Finger pairwise 3D relative offset (4D -> n_heads)
+            self.ff_bias_mlp = nn.Sequential(nn.Linear(4, 24), nn.SiLU(), nn.Linear(24, n_heads))
+
         self.token_pos_emb = nn.Parameter(torch.randn(1, self.n_tokens, d_token) * 0.02)
         self.blocks = nn.ModuleList([_PreLNTransformerBlock(d_token, n_heads, ffn_mult, dropout) for _ in range(n_layers)])
         self.out_norm = nn.LayerNorm(d_token)
+
+    def _build_geom_bias(self, x_norm: torch.Tensor) -> torch.Tensor:
+        bsz = x_norm.shape[0]
+        lo = self.layout
+        x_phys = x_norm * self.obs_std.unsqueeze(0) + self.obs_mean.unsqueeze(0)
+        tip_x = x_phys[:, lo.tip_x_rel]            # (B, 5) meters
+        tip_y = x_phys[:, lo.tip_y_rel]            # (B, 5) meters
+        tip_z = x_phys[:, lo.tip_heights]          # (B, 5) meters
+        key_x = x_phys[:, lo.local_key_x_rel]      # (B, K) meters
+        key_blk = x_phys[:, lo.local_key_is_black] # (B, K) {0, 1}
+
+        dx_pitch = (tip_x.unsqueeze(2) - key_x.unsqueeze(1)) / self.white_pitch_m  # (B, 5, K)
+        abs_dx = dx_pitch.abs()
+        prox_x = torch.exp(-0.5 * (dx_pitch / 0.55).pow(2))
+        blk_e = key_blk.unsqueeze(1).expand(bsz, 5, self.local_keys)
+        ty_e = (tip_y / self.geom_scale_m).unsqueeze(2).expand(bsz, 5, self.local_keys)
+        tz_e = (tip_z / self.geom_scale_m).unsqueeze(2).expand(bsz, 5, self.local_keys)
+        fk_feat = torch.stack([dx_pitch, abs_dx, prox_x, blk_e, ty_e, tz_e], dim=-1)  # (B, 5, K, 6)
+
+        fk_b = self.fk_bias_mlp(fk_feat).permute(0, 3, 1, 2)  # (B, H, 5, K)
+        kf_b = self.kf_bias_mlp(fk_feat).permute(0, 3, 2, 1)  # (B, H, K, 5)
+
+        dx_ff = (tip_x.unsqueeze(2) - tip_x.unsqueeze(1)) / self.white_pitch_m
+        dy_ff = (tip_y.unsqueeze(2) - tip_y.unsqueeze(1)) / self.geom_scale_m
+        dz_ff = (tip_z.unsqueeze(2) - tip_z.unsqueeze(1)) / self.geom_scale_m
+        ff_feat = torch.stack([dx_ff, dx_ff.abs(), dy_ff, dz_ff], dim=-1)  # (B, 5, 5, 4)
+        ff_b = self.ff_bias_mlp(ff_feat).permute(0, 3, 1, 2)  # (B, H, 5, 5)
+
+        bias = torch.zeros(bsz, self.n_heads, self.n_tokens, self.n_tokens, device=x_norm.device, dtype=x_norm.dtype)
+        bias[:, :, 1:6, 6:] = fk_b
+        bias[:, :, 6:, 1:6] = kf_b
+        bias[:, :, 1:6, 1:6] = ff_b
+        return bias.reshape(bsz * self.n_heads, self.n_tokens, self.n_tokens)
 
     def forward(self, obs_norm: torch.Tensor) -> torch.Tensor:
         lead = obs_norm.shape[:-1]
@@ -201,9 +260,10 @@ class _FactorizedEntityEncoder(nn.Module):
         key_feats = torch.stack([kx_rel, k_blk, kd, kv, kp], dim=-1)
         t_keys = self.key_shared(key_feats)
 
+        attn_bias = self._build_geom_bias(x) if self.use_geom_bias else None
         tokens = torch.cat([t_wrist, t_fingers, t_keys], dim=1) + self.token_pos_emb
         for blk in self.blocks:
-            tokens = blk(tokens)
+            tokens = blk(tokens, attn_bias=attn_bias)
         tokens = self.out_norm(tokens)
         return tokens.view(*lead, self.n_tokens, -1)
 
@@ -216,6 +276,11 @@ class FactorizedTokenJEPA(BaseEmbodiedWorldModel):
         self.layout = layout
         self.local_keys = local_keys
         self.d_token = arch_cfg.d_token
+        self.n_heads = arch_cfg.n_heads
+        self.use_geom_bias = bool(arch_cfg.use_geom_bias)
+        self.use_wrist_broadcast = bool(arch_cfg.use_wrist_broadcast)
+        self.white_pitch_m = float(arch_cfg.white_pitch_m)
+        self.geom_scale_m = float(arch_cfg.geom_scale_m)
 
         self.encoder = _FactorizedEntityEncoder(
             layout=layout,
@@ -225,6 +290,9 @@ class FactorizedTokenJEPA(BaseEmbodiedWorldModel):
             n_layers=arch_cfg.enc_layers,
             ffn_mult=arch_cfg.ffn_mult,
             dropout=arch_cfg.dropout,
+            use_geom_bias=arch_cfg.use_geom_bias,
+            white_pitch_m=arch_cfg.white_pitch_m,
+            geom_scale_m=arch_cfg.geom_scale_m,
         )
         self.target_encoder = copy.deepcopy(self.encoder)
         for p in self.target_encoder.parameters():
@@ -234,6 +302,12 @@ class FactorizedTokenJEPA(BaseEmbodiedWorldModel):
         self.act_wrist_proj = nn.Linear(5, arch_cfg.d_token)
         self.act_thumb_proj = nn.Linear(5, arch_cfg.d_token)
         self.act_finger4_proj = nn.Linear(3, arch_cfg.d_token)
+        self.act_wrist_to_keys = nn.Linear(5, arch_cfg.d_token) if self.use_wrist_broadcast else None
+        self.pred_ff_bias_mlp = (
+            nn.Sequential(nn.Linear(4, 24), nn.SiLU(), nn.Linear(24, arch_cfg.n_heads))
+            if self.use_geom_bias
+            else None
+        )
 
         self.pred_blocks = nn.ModuleList(
             [_PreLNTransformerBlock(arch_cfg.d_token, arch_cfg.n_heads, arch_cfg.ffn_mult, arch_cfg.dropout) for _ in range(arch_cfg.pred_layers)]
@@ -241,11 +315,32 @@ class FactorizedTokenJEPA(BaseEmbodiedWorldModel):
         self.pred_norm = nn.LayerNorm(arch_cfg.d_token)
 
         # Entity-aligned physical, proprioceptive, and optional acoustic event probe heads
-        self.tip_pos_head = nn.Linear(arch_cfg.d_token, 3)
-        self.force_head = nn.Linear(arch_cfg.d_token, 1)
-        self.key_probe_head = nn.Linear(arch_cfg.d_token, 3)  # depth, key_vel, strike_vel
+        def _make_probe(out_dim: int) -> nn.Module:
+            if arch_cfg.use_mlp_probes:
+                return nn.Sequential(
+                    nn.LayerNorm(arch_cfg.d_token),
+                    nn.Linear(arch_cfg.d_token, arch_cfg.d_token),
+                    nn.SiLU(),
+                    nn.Linear(arch_cfg.d_token, out_dim),
+                )
+            return nn.Linear(arch_cfg.d_token, out_dim)
+
+        self.tip_pos_head = _make_probe(3)
+        self.force_head = _make_probe(1)
+        self.key_probe_head = _make_probe(3)  # depth, key_vel, strike_vel
         self.predict_acoustic_events = bool(arch_cfg.predict_acoustic_events)
-        self.acoustic_probe_head = nn.Linear(arch_cfg.d_token, 2) if self.predict_acoustic_events else None
+        self.acoustic_probe_head = _make_probe(2) if self.predict_acoustic_events else None
+
+    @torch.no_grad()
+    def set_obs_norm(self, obs_mean: object, obs_std: object) -> None:
+        if not self.use_geom_bias:
+            return
+        m = torch.as_tensor(obs_mean, dtype=torch.float32, device=self.encoder.obs_mean.device)
+        s = torch.as_tensor(obs_std, dtype=torch.float32, device=self.encoder.obs_std.device)
+        self.encoder.obs_mean.copy_(m)
+        self.encoder.obs_std.copy_(s)
+        self.target_encoder.obs_mean.copy_(m)
+        self.target_encoder.obs_std.copy_(s)
 
     def encode(self, obs_norm: torch.Tensor) -> torch.Tensor:
         return self.encoder(obs_norm)
@@ -259,12 +354,28 @@ class FactorizedTokenJEPA(BaseEmbodiedWorldModel):
         a_wrist = self.act_wrist_proj(act[:, :5]).unsqueeze(1)
         a_thumb = self.act_thumb_proj(act[:, 5:10]).unsqueeze(1)
         a_f4 = self.act_finger4_proj(act[:, 10:].view(bsz, 4, 3))
-        a_keys = torch.zeros(bsz, self.local_keys, self.d_token, device=z.device, dtype=z.dtype)
+        if self.act_wrist_to_keys is not None:
+            a_keys = self.act_wrist_to_keys(act[:, :5]).unsqueeze(1).expand(bsz, self.local_keys, self.d_token)
+        else:
+            a_keys = torch.zeros(bsz, self.local_keys, self.d_token, device=z.device, dtype=z.dtype)
         act_tokens = torch.cat([a_wrist, a_thumb, a_f4, a_keys], dim=1)
+
+        pred_bias = None
+        if self.pred_ff_bias_mlp is not None:
+            tip_est = self.tip_pos_head(z[:, 1:6])  # (B, 5, 3)
+            dx_ff = (tip_est[:, :, 0:1] - tip_est[:, None, :, 0]) / self.white_pitch_m
+            dy_ff = (tip_est[:, :, 1:2] - tip_est[:, None, :, 1]) / self.geom_scale_m
+            dz_ff = (tip_est[:, :, 2:3] - tip_est[:, None, :, 2]) / self.geom_scale_m
+            ff_feat = torch.stack([dx_ff, dx_ff.abs(), dy_ff, dz_ff], dim=-1)
+            ff_b = self.pred_ff_bias_mlp(ff_feat).permute(0, 3, 1, 2)
+            n_tok = z.shape[1]
+            pb = torch.zeros(bsz, self.n_heads, n_tok, n_tok, device=z.device, dtype=z.dtype)
+            pb[:, :, 1:6, 1:6] = ff_b
+            pred_bias = pb.reshape(bsz * self.n_heads, n_tok, n_tok)
 
         h = z + act_tokens
         for blk in self.pred_blocks:
-            h = blk(h)
+            h = blk(h, attn_bias=pred_bias)
         return self.pred_norm(h)
 
     def predict_probes(self, z: torch.Tensor) -> dict[str, torch.Tensor]:

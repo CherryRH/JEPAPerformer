@@ -1,0 +1,45 @@
+# High-density music-free physical exploration dataset for W01-WM-02 Precision World Model
+# 3x larger (480 train / 32 eval eps = 96,000 frames) with rapid 5-finger edge alternation
+# covering millimeter white-apron / black-key boundary transitions under inter-finger collision.
+
+env_config_path: "configs/env/piano88_bio22_listening.yaml"
+
+collection:
+  train_episodes: 480
+  eval_episodes: 32
+  episode_steps: 200
+  train_seed: 3000
+  eval_seed: 9600
+  workers: 8
+  eval_snapshot_stride: 25
+  eval_rollout_horizon: 20
+  output_dir: "data/stage_a_precision"
+
+primitive_weights:
+  velocity_strikes: 0.22
+  random_chords: 0.18
+  staggered_contact: 0.18
+  rapid_edge_alternation: 0.20
+  wrist_slides_splay: 0.12
+  smooth_babbling: 0.10
+
+primitives:
+  wrist_x_sample_range: [-0.48, 0.48]
+  strike_ramp_steps_range: [1, 12]
+  strike_hold_steps_range: [2, 20]
+  strike_release_steps_range: [3, 14]
+  chord_min_fingers: 2
+  chord_max_fingers: 5
+  babble_ou_rho: 0.82
+  babble_ou_sigma: 0.42
+  slide_wrist_dx_range: [-0.85, 0.85]
+  white_key_wy_norm: -0.60
+  black_key_wy_norm: 0.90
+  black_key_wz_norm: 0.45
+  black_key_prob: 0.35
+  hover_flex_norm: -0.65
+  strike_flex_norm: 1.00
+  strike_pip_norm: 0.15
+  thumb_cmc_strike_norm: 1.00
+  thumb_ip_strike_norm: 0.25
+  splay_amp_range: [-0.90, 0.90]

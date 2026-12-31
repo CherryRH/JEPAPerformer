@@ -206,6 +206,8 @@ def train_world_model(cfg: WorldModelConfig, device: torch.device | None = None)
         act_dim=env.act_dim,
         local_keys=env_cfg.keyboard.local_key_window,
     ).to(dev)
+    if hasattr(model, "set_obs_norm"):
+        model.set_obs_norm(obs_mean, obs_std)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.train.lr, weight_decay=cfg.train.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, cfg.train.epochs))

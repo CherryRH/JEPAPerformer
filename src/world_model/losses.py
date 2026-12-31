@@ -91,6 +91,13 @@ def compute_wm_loss(
     ).mean(dim=(-1, -2))
     l_tip = (tip_err * h_weights.unsqueeze(0)).mean()
 
+    l_tip_sep = torch.tensor(0.0, device=device)
+    if loss_cfg.w_tip_sep > 0.0:
+        pred_sep = probes["tip_pos_rel"][..., 1:, 0] - probes["tip_pos_rel"][..., :-1, 0]
+        true_sep = true_tip_pos[..., 1:, 0] - true_tip_pos[..., :-1, 0]
+        sep_err = F.smooth_l1_loss(pred_sep, true_sep, reduction="none", beta=loss_cfg.tip_pos_beta).mean(dim=-1)
+        l_tip_sep = (sep_err * h_weights.unsqueeze(0)).mean()
+
     f_err = F.smooth_l1_loss(probes["forces_norm"], true_forces_norm, reduction="none").mean(dim=-1)
     l_force = (f_err * h_weights.unsqueeze(0)).mean()
 
@@ -126,6 +133,10 @@ def compute_wm_loss(
             + loss_cfg.w_tip_pos * l_tip0
             + loss_cfg.w_force * l_f0
         )
+        if loss_cfg.w_tip_sep > 0.0:
+            p0_sep = p0["tip_pos_rel"][..., 1:, 0] - p0["tip_pos_rel"][..., :-1, 0]
+            t0_sep = h0_targets["tip_pos_rel"][..., 1:, 0] - h0_targets["tip_pos_rel"][..., :-1, 0]
+            l_h0 = l_h0 + loss_cfg.w_tip_sep * F.smooth_l1_loss(p0_sep, t0_sep, beta=loss_cfg.tip_pos_beta)
         if loss_cfg.w_ringing > 0.0 and "local_ringing" in h0_targets and "local_ringing_logits" in p0:
             pos_w_rg0 = torch.tensor(loss_cfg.ringing_pos_weight, device=device, dtype=d0.dtype)
             l_rg0 = F.binary_cross_entropy_with_logits(
@@ -141,6 +152,7 @@ def compute_wm_loss(
         + loss_cfg.w_key_vel * l_kvel
         + loss_cfg.w_strike_vel * l_svel
         + loss_cfg.w_tip_pos * l_tip
+        + loss_cfg.w_tip_sep * l_tip_sep
         + loss_cfg.w_force * l_force
         + loss_cfg.w_onset * l_onset
         + loss_cfg.w_ringing * l_ring
@@ -156,6 +168,7 @@ def compute_wm_loss(
         "key_vel": float(l_kvel.item()),
         "strike_vel": float(l_svel.item()),
         "tip_pos": float(l_tip.item()),
+        "tip_sep": float(l_tip_sep.item()),
         "force": float(l_force.item()),
         "onset": float(l_onset.item()),
         "ringing": float(l_ring.item()),

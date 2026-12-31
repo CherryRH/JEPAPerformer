@@ -19,6 +19,7 @@ PRIMITIVE_NAMES = (
     "staggered_contact",
     "wrist_slides_splay",
     "smooth_babbling",
+    "rapid_edge_alternation",
 )
 
 
@@ -221,6 +222,43 @@ def _generate_episode_actions(
                 t += ramp + hold + rel + rest_gap
         return np.clip(actions, -1.0, 1.0)
 
+    if mode == "rapid_edge_alternation":
+        # Fast sequential 5-finger runs sweeping wrist_y across white-apron and black-key boundary
+        t = 0
+        wy = float(rng.uniform(-0.85, 0.90))
+        wz = float(rng.uniform(-0.15, 0.45))
+        dx = float(rng.uniform(-0.55, 0.55))
+        seq_dir = 1 if float(rng.random()) < 0.5 else -1
+        f_cur = 0 if seq_dir > 0 else 4
+        while t < steps:
+            if float(rng.random()) < 0.18:
+                wy = float(rng.uniform(-0.85, 0.90))
+                wz = float(rng.uniform(-0.15, 0.45))
+                dx = float(rng.uniform(-0.55, 0.55))
+            if float(rng.random()) < 0.20:
+                seq_dir = -seq_dir
+            ramp = int(rng.integers(1, 5))
+            hold = int(rng.integers(2, 7))
+            rel = int(rng.integers(2, 6))
+            abd = float(rng.uniform(-0.65, 0.65))
+            dur_n = ramp + hold + rel
+            for k in range(dur_n):
+                if t + k >= steps:
+                    break
+                actions[t + k, 0] = dx * 0.45
+                actions[t + k, 1] = wy
+                actions[t + k, 2] = wz
+                if k < ramp:
+                    alpha = (k + 1) / float(ramp)
+                elif k < ramp + hold:
+                    alpha = 1.0
+                else:
+                    alpha = max(0.0, 1.0 - (k - ramp - hold + 1) / float(rel))
+                _set_finger_action(actions[t + k], f_cur, alpha, abd, cfg)
+            f_cur = (f_cur + seq_dir) % 5
+            t += max(2, ramp + hold)
+        return np.clip(actions, -1.0, 1.0)
+
     # wrist_slides_splay: lateral hand shifts + roll/pitch + splay + intermittent strikes
     t = 0
     while t < steps:
@@ -252,7 +290,7 @@ def _collect_worker_chunk(args: tuple[ExploreConfig, list[int], bool]) -> dict[s
     env_cfg = load_env_config(cfg.env_config_path)
     env = Piano88Bio22Env(cfg=env_cfg)
 
-    names = list(PRIMITIVE_NAMES)
+    names = [k for k in PRIMITIVE_NAMES if cfg.primitive_weights.get(k, 0.0) > 0.0]
     probs = np.array([cfg.primitive_weights[k] for k in names], dtype=np.float64)
     probs /= probs.sum()
 
