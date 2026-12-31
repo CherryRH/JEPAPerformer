@@ -5,14 +5,14 @@ primitives_config_path: "configs/data/primitives_base.yaml"
 corpus_config_path: "configs/data/midi_corpus.yaml"
 song_eval_config_path: "configs/eval/songs.yaml"
 listening_reward_config_path: "configs/listening/reward_base.yaml"
-controller_config_path: "configs/controller/exec_w01_ctrl06b_clean_polish.yaml"
-controller_checkpoint_path: "checkpoints/w01_ppo02_listening_v2/controller.pt"
+controller_config_path: "configs/controller/exec_w01_ctrl08_wm02_dyna.yaml"
+controller_checkpoint_path: "checkpoints/w01_ppo03_wm02_listening/controller.pt"
 checkpoints_root: "checkpoints"
 web_dist_dir: "web/dist"
 
 runtime:
   default_source: "song"
-  default_song_id: "czerny_op599_015"
+  default_song_id: "hanon_no05"
   song_max_duration_sec: 30.0
   default_category: "mixed_random"
   episode_duration_sec: 7.5
