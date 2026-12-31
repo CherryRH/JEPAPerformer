@@ -181,9 +181,14 @@ def test_hold_note_judge_lifecycle_miss_early_retrigger_and_full_combo() -> None
     assert bd_ret.r_extra <= -cfg.w_extra_onset + 1e-6
     assert j2.n_extra_onsets == 1
 
-    # Case 3: Skipping note past onset + head_tol triggers explicit -w_miss penalty
+    # Case 3: Late catch inside late_tol_sec enters HOLDING with modest positive score (no extra/overhang cliff)
+    j_late = HoldNoteJudge(cmd1, cfg, key_x, lookahead_sec=1.0)
+    bd_late = j_late.step(_mock_step(0.30, d40, p40, [_ev(0.30, "note_on", 40, 61, 0.6)]), 0.0, 0.26, rest, rest, rest)
+    assert bd_late.r_onset > 0.0 and bd_late.r_extra == 0.0 and j_late.n_missed == 0
+
+    # Case 4: Skipping note past miss deadline triggers explicit -w_miss penalty
     j3 = HoldNoteJudge(cmd1, cfg, key_x, lookahead_sec=1.0)
-    bd_miss = j3.step(_mock_step(0.30, zero_d, zero_p, []), 0.0, 0.26, rest, rest, rest)
+    bd_miss = j3.step(_mock_step(0.36, zero_d, zero_p, []), 0.0, 0.32, rest, rest, rest)
     assert j3.n_missed == 1
     assert bd_miss.r_onset <= -cfg.w_miss + 1e-6
 

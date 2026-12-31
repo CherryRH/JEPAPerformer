@@ -184,6 +184,11 @@ class HoldNoteJudge:
         self.durations = np.array([max(c.duration_sec, 1e-3) for c in commands], dtype=np.float64)
         self.end_times = self.onset_times + self.durations
         self.tail_tols = np.minimum(cfg.tail_tol_sec, cfg.tail_max_dur_frac * self.durations)
+        self.miss_deadlines = np.minimum(
+            self.onset_times + max(cfg.head_tol_sec, cfg.late_tol_sec),
+            np.maximum(self.onset_times + cfg.head_tol_sec, self.end_times),
+        )
+        self.was_late_hit = np.zeros(n, dtype=bool)
 
         self.combo: int = 0
         self.max_combo: int = 0
@@ -256,7 +261,8 @@ class HoldNoteJudge:
                             r_sustain += cfg.w_tail * tail_score
                             self.states[idx] = _STATE_COMPLETED
                             self.n_completed += 1
-                            r_sustain += self._advance_combo()
+                            if not self.was_late_hit[idx]:
+                                r_sustain += self._advance_combo()
                         else:
                             self.states[idx] = _STATE_RELEASED
                             self.n_early_released += 1
@@ -266,22 +272,36 @@ class HoldNoteJudge:
                         break
             elif ev.type == "note_on":
                 hit_idx = None
-                best_dt = cfg.head_tol_sec + 1.0
+                best_dt = max(cfg.head_tol_sec, cfg.late_tol_sec) + 1.0
+                is_late = False
                 for idx, cmd in enumerate(self.commands):
                     if self.states[idx] != _STATE_PENDING or cmd.key_index != ev.key_index:
                         continue
-                    dt_on = abs(ev.time - cmd.onset_sec)
-                    if dt_on <= cfg.head_tol_sec and dt_on < best_dt:
-                        best_dt = dt_on
-                        hit_idx = idx
+                    signed_dt = ev.time - cmd.onset_sec
+                    if -cfg.head_tol_sec <= signed_dt <= cfg.head_tol_sec:
+                        if abs(signed_dt) < best_dt or is_late:
+                            best_dt = abs(signed_dt)
+                            hit_idx = idx
+                            is_late = False
+                    elif cfg.head_tol_sec < signed_dt <= (float(self.miss_deadlines[idx]) - cmd.onset_sec):
+                        if hit_idx is None or (is_late and signed_dt < best_dt):
+                            best_dt = signed_dt
+                            hit_idx = idx
+                            is_late = True
                 if hit_idx is not None:
-                    head_acc = 1.0 - best_dt / max(cfg.head_tol_sec, 1e-6)
-                    head_score = cfg.head_min_score + (1.0 - cfg.head_min_score) * head_acc
                     vel_err = abs(float(ev.velocity) - float(self.commands[hit_idx].target_velocity))
                     vel_score = max(0.0, 1.0 - cfg.w_vel_err * vel_err)
-                    r_onset += cfg.w_head * head_score * vel_score
+                    if not is_late:
+                        head_acc = 1.0 - best_dt / max(cfg.head_tol_sec, 1e-6)
+                        head_score = cfg.head_min_score + (1.0 - cfg.head_min_score) * head_acc
+                        r_onset += cfg.w_head * head_score * vel_score
+                        self.n_head_hits += 1
+                    else:
+                        # Late catch: modest positive credit, enters HOLDING (no -16 late-hit cliff!)
+                        r_onset += cfg.w_head * cfg.late_head_score * vel_score
+                        self.was_late_hit[hit_idx] = True
+                        self._break_combo()
                     self.states[hit_idx] = _STATE_HOLDING
-                    self.n_head_hits += 1
                 else:
                     r_extra -= cfg.w_extra_onset
                     self.n_extra_onsets += 1
@@ -296,7 +316,7 @@ class HoldNoteJudge:
             st = int(self.states[idx])
             ki = cmd.key_index
             if st == _STATE_PENDING:
-                if t_now > self.onset_times[idx] + cfg.head_tol_sec:
+                if t_now > float(self.miss_deadlines[idx]):
                     self.states[idx] = _STATE_MISSED
                     self.n_missed += 1
                     r_onset -= cfg.w_miss
@@ -309,6 +329,8 @@ class HoldNoteJudge:
                 if t_now <= t_end + t_tol:
                     allowed_ring_mask[ki] = True
                     if ringing_mask[ki] and t_now <= t_end + dt:
+                        if cfg.w_hold_step > 0.0:
+                            r_sustain += cfg.w_hold_step
                         frac_step = min(dt / float(self.durations[idx]), max(0.0, 1.0 - float(self.hold_credit_given[idx])))
                         if frac_step > 0.0:
                             r_sustain += cfg.w_hold * frac_step

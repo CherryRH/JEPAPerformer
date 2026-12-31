@@ -76,6 +76,7 @@ class PPOConfig:
     target_kl: float
     grad_clip_norm: float
     value_warmup_iters: int
+    actor_warmup_iters: int
     value_hidden_dim: int
     value_goal_embed_dim: int
     use_asymmetric_critic: bool
@@ -132,6 +133,7 @@ def load_ppo_config(path: str | Path) -> PPOConfig:
         target_kl=float(o["target_kl"]),
         grad_clip_norm=float(o["grad_clip_norm"]),
         value_warmup_iters=int(o["value_warmup_iters"]),
+        actor_warmup_iters=int(o.get("actor_warmup_iters", 0)),
         value_hidden_dim=int(o["value_hidden_dim"]),
         value_goal_embed_dim=int(o["value_goal_embed_dim"]),
         use_asymmetric_critic=bool(o.get("use_asymmetric_critic", False)),
@@ -753,9 +755,14 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
         for it in range(1, cfg.iterations + 1):
             frac = (it - 1) / float(max(1, cfg.iterations - 1))
             lr_scale = cfg.lr_min_ratio + 0.5 * (1.0 - cfg.lr_min_ratio) * (1.0 + math.cos(math.pi * frac))
+            actor_lr_scale = lr_scale
+            if cfg.actor_warmup_iters > 0 and it > cfg.value_warmup_iters:
+                post_warm = it - cfg.value_warmup_iters
+                if post_warm <= cfg.actor_warmup_iters:
+                    actor_lr_scale *= float(post_warm) / float(cfg.actor_warmup_iters + 1)
             for idx_pg, pg in enumerate(opt_actor.param_groups):
                 base_lr = cfg.policy_lr if idx_pg == 0 else cfg.policy_lr * 10.0
-                pg["lr"] = base_lr * lr_scale
+                pg["lr"] = base_lr * actor_lr_scale
             for pg in opt_value.param_groups:
                 pg["lr"] = cfg.value_lr * lr_scale
             if use_cosine_std:

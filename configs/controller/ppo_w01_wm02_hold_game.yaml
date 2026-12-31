@@ -39,15 +39,16 @@ ppo:
   ppo_epochs: 4
   chunk_len: 25
   batch_chunks: 64
-  policy_lr: 0.00010
+  policy_lr: 0.00006
   value_lr: 0.0008
-  lr_min_ratio: 0.12
+  lr_min_ratio: 0.15
   entropy_coef: 0.0002
   value_coef: 0.5
-  kl_to_ref_coef: 0.0
+  kl_to_ref_coef: 0.005
   target_kl: 0.015
   grad_clip_norm: 0.8
   value_warmup_iters: 3
+  actor_warmup_iters: 3
   value_hidden_dim: 256
   value_goal_embed_dim: 64
   use_asymmetric_critic: true

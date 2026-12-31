@@ -1,31 +1,30 @@
-# Continuous Rhythm-Game Hold-Note Judgement Reward (Listening-First RL v3)
-# Every KeyStrokeCommand follows a strict one-way lifecycle:
-#   PENDING -> HOLDING -> COMPLETED (clean tail release inside +-tail_tol, zero overhang cliff)
-#                      -> RELEASED  (early release keeps proportional hold credit, immediately consumed)
-#                      -> OVERHANG  (held past end + tail_tol, penalized per step)
-#   PENDING -> MISSED   (passes onset + head_tol unplayed -> explicit -w_miss penalty!)
-# Re-pressing a consumed/RELEASED key is penalized as -w_extra_onset. Dense combo streak + 4-note
-# phrase bonus + episode Full Combo bonus drive high recall AND ultra-low false strikes simultaneously.
+# Continuous Rhythm-Game Hold-Note Judgement Reward (Listening-First RL v3b)
+# Strictly ordered payoff with smooth Late-Catch band (eliminates the -16 late-hit cliff):
+#   Clean Full Hold (~+11..16) >> Early Release (~+6.5) > Late Catch (~+4.5) >> Miss (-2.2) > Extra (-3.8)
+# Once released early, the note is consumed (RELEASED) so re-pressing it is penalized as -w_extra_onset.
 
 use_hold_game_judge: true
 
-# Continuous head & tail judgement windows
+# Continuous head, late-catch, and tail judgement windows
 onset_tol_sec: 0.065
 head_tol_sec: 0.065
-head_min_score: 0.45
-tail_tol_sec: 0.070
+late_tol_sec: 0.140
+head_min_score: 0.50
+late_head_score: 0.20
+tail_tol_sec: 0.075
 tail_max_dur_frac: 0.45
 tail_min_score: 0.45
 
-# Strictly ordered payoff: Clean Hold (~+9.5) >> Early Release (~+5.2) > Dirty (~+3.0) >> Miss (-3.2)
-w_head: 4.0
+# Strictly positive-bias payoff for clean play, explicit miss penalty, zero overhang cliff in +-tail_tol
+w_head: 5.0
 w_vel_err: 0.7
-w_hold: 2.6
-w_tail: 2.0
-w_miss: 3.2
-w_extra_onset: 3.6
-w_overhang_step: 1.6
-w_precontact_wrong: 0.30
+w_hold: 2.5
+w_hold_step: 1.2
+w_tail: 2.5
+w_miss: 2.2
+w_extra_onset: 3.8
+w_overhang_step: 1.5
+w_precontact_wrong: 0.25
 precontact_lead_sec: 0.05
 
 # Combo streak, 4-note clean phrase clear, and episode Full Combo bonus
@@ -44,6 +43,6 @@ reach_scale_m: 0.1652
 
 # Principle 3: Lightweight macro biomechanical smoothness & anti-crossing
 w_smooth: 0.25
-w_rest_effort: 0.06
-w_crossing: 0.65
+w_rest_effort: 0.05
+w_crossing: 0.55
 min_tip_sep_m: 0.014
