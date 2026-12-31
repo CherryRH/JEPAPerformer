@@ -215,3 +215,8 @@ def test_asymmetric_critic_and_hold_game_ppo_config() -> None:
         torch.randn(4, PRIVILEGED_CRITIC_DIM),
     )
     assert v.shape == (4,) and torch.isfinite(v).all()
+
+    f_cfg = load_ppo_config("configs/controller/ppo_w01_ablate_frozen.yaml")
+    u_cfg = load_ppo_config("configs/controller/ppo_w01_ablate_unfrozen.yaml")
+    assert (not f_cfg.unfreeze_wm_encoder) and u_cfg.unfreeze_wm_encoder
+    assert u_cfg.wm_encoder_lr > 0.0

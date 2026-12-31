@@ -81,6 +81,8 @@ class PPOConfig:
     value_goal_embed_dim: int
     use_asymmetric_critic: bool
     priv_embed_dim: int
+    unfreeze_wm_encoder: bool
+    wm_encoder_lr: float
     eval_every_iters: int
     select_best_checkpoint: bool
     best_eval_song_weight: float
@@ -156,6 +158,8 @@ def load_ppo_config(path: str | Path) -> PPOConfig:
         value_goal_embed_dim=int(o["value_goal_embed_dim"]),
         use_asymmetric_critic=bool(o.get("use_asymmetric_critic", False)),
         priv_embed_dim=int(o.get("priv_embed_dim", 64)),
+        unfreeze_wm_encoder=bool(o.get("unfreeze_wm_encoder", False)),
+        wm_encoder_lr=float(o.get("wm_encoder_lr", 0.000015)),
         eval_every_iters=int(e["eval_every_iters"]),
         select_best_checkpoint=bool(e["select_best_checkpoint"]),
         best_eval_song_weight=float(e["best_eval_song_weight"]),
@@ -374,7 +378,7 @@ def _init_ppo_worker(
 
 
 def _collect_ppo_worker_chunk(args: tuple[Any, ...]) -> dict[str, Any]:
-    policy_state, action_std, seeds, ep_dur_sec, chunk_len, jitter_lim = args
+    policy_state, wm_state, action_std, seeds, ep_dur_sec, chunk_len, jitter_lim = args
     st = _WORKER_STATE
     env: Piano88Bio22Env = st["env"]
     env_cfg = st["env_cfg"]
@@ -386,6 +390,9 @@ def _collect_ppo_worker_chunk(args: tuple[Any, ...]) -> dict[str, Any]:
     obs_mean = st["obs_mean"]
     obs_std = st["obs_std"]
 
+    if wm_state is not None:
+        wm.load_state_dict(wm_state)
+        wm.eval()
     policy.load_state_dict(policy_state)
     policy.eval()
 
@@ -665,12 +672,15 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
     obs_mean = ckpt["obs_mean"].astype(np.float32)
     obs_std = ckpt["obs_std"].astype(np.float32)
 
-    # 1. Frozen JEPA World Model encoder (stationary physical perception)
+    # 1. JEPA World Model encoder (frozen by default; optionally fine-tuned by Stage C PPO)
     wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window).to(dev)
     wm.load_state_dict(wm_sd_init)
     wm.eval()
     for p in wm.parameters():
         p.requires_grad_(False)
+    if cfg.unfreeze_wm_encoder:
+        for p in wm.encoder.parameters():
+            p.requires_grad_(True)
 
     wm_cpu = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)
     wm_cpu.load_state_dict(wm_sd_init)
@@ -726,25 +736,28 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
         priv_embed_dim=cfg.priv_embed_dim,
     ).to(dev)
 
-    if use_cosine_std:
-        opt_actor = torch.optim.AdamW(actor.policy.parameters(), lr=cfg.policy_lr, weight_decay=1e-4)
-    else:
-        opt_actor = torch.optim.AdamW(
-            [
-                {"params": list(actor.policy.parameters()), "lr": cfg.policy_lr, "weight_decay": 1e-4},
-                {"params": [actor.log_std], "lr": cfg.policy_lr * 10.0, "weight_decay": 0.0},
-            ]
+    actor_param_groups: list[dict[str, Any]] = [
+        {"params": list(actor.policy.parameters()), "lr": cfg.policy_lr, "weight_decay": 1e-4, "base_lr": cfg.policy_lr}
+    ]
+    if not use_cosine_std:
+        actor_param_groups.append(
+            {"params": [actor.log_std], "lr": cfg.policy_lr * 10.0, "weight_decay": 0.0, "base_lr": cfg.policy_lr * 10.0}
         )
+    if cfg.unfreeze_wm_encoder:
+        actor_param_groups.append(
+            {"params": list(wm.encoder.parameters()), "lr": cfg.wm_encoder_lr, "weight_decay": 1e-4, "base_lr": cfg.wm_encoder_lr}
+        )
+    opt_actor = torch.optim.AdamW(actor_param_groups)
     opt_value = torch.optim.AdamW(value_net.parameters(), lr=cfg.value_lr, weight_decay=1e-4)
 
     out_dir = Path(cfg.checkpoint_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     wm_cpu_sd = {k: v.detach().cpu() for k, v in wm_cpu.state_dict().items()}
 
-    def _build_payload(pol_sd: dict[str, Any]) -> dict[str, Any]:
+    def _build_payload(pol_sd: dict[str, Any], wm_sd_cur: dict[str, Any] | None = None) -> dict[str, Any]:
         return {
             "exp_name": cfg.exp_name,
-            "wm_state_dict": wm_cpu_sd,
+            "wm_state_dict": wm_cpu_sd if wm_sd_cur is None else wm_sd_cur,
             "policy_state_dict": pol_sd,
             "policy_cfg": asdict(pol_cfg),
             "obs_mean": obs_mean,
@@ -755,7 +768,8 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
 
     print(
         f"[{cfg.exp_name}] Real-Physics Listening PPO | init={cfg.init_checkpoint_path} | "
-        f"iters={cfg.iterations} eps/iter={cfg.episodes_per_iter} workers={cfg.workers} device={dev}"
+        f"unfreeze_wm={cfg.unfreeze_wm_encoder} iters={cfg.iterations} eps/iter={cfg.episodes_per_iter} "
+        f"workers={cfg.workers} device={dev}"
     )
 
     t_start = time.perf_counter()
@@ -803,9 +817,8 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                 post_warm = it - cfg.value_warmup_iters
                 if post_warm <= cfg.actor_warmup_iters:
                     actor_lr_scale *= float(post_warm) / float(cfg.actor_warmup_iters + 1)
-            for idx_pg, pg in enumerate(opt_actor.param_groups):
-                base_lr = cfg.policy_lr if idx_pg == 0 else cfg.policy_lr * 10.0
-                pg["lr"] = base_lr * actor_lr_scale
+            for pg in opt_actor.param_groups:
+                pg["lr"] = float(pg["base_lr"]) * actor_lr_scale
             for pg in opt_value.param_groups:
                 pg["lr"] = cfg.value_lr * lr_scale
             if use_cosine_std:
@@ -813,19 +826,20 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                 actor.set_std(std_cur)
 
             pol_cpu_sd = {k: v.detach().cpu() for k, v in actor.policy.state_dict().items()}
+            wm_worker_sd = {k: v.detach().cpu() for k, v in wm.state_dict().items()} if cfg.unfreeze_wm_encoder else None
             act_std_np = actor.get_std().detach().cpu().numpy()
             seeds = [cfg.seed + it * 1000 + i for i in range(cfg.episodes_per_iter)]
 
             if pool is None:
                 batch = _collect_ppo_worker_chunk(
-                    (pol_cpu_sd, act_std_np, seeds, cfg.episode_duration_sec, cfg.chunk_len, cfg.reset_wrist_jitter_m)
+                    (pol_cpu_sd, wm_worker_sd, act_std_np, seeds, cfg.episode_duration_sec, cfg.chunk_len, cfg.reset_wrist_jitter_m)
                 )
             else:
                 chunks_s: list[list[int]] = [[] for _ in range(n_workers)]
                 for idx, s in enumerate(seeds):
                     chunks_s[idx % n_workers].append(s)
                 t_args = [
-                    (pol_cpu_sd, act_std_np, ch, cfg.episode_duration_sec, cfg.chunk_len, cfg.reset_wrist_jitter_m)
+                    (pol_cpu_sd, wm_worker_sd, act_std_np, ch, cfg.episode_duration_sec, cfg.chunk_len, cfg.reset_wrist_jitter_m)
                     for ch in chunks_s
                     if ch
                 ]
@@ -877,6 +891,11 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
 
             # Reshape into (N * C, chunk_len, ...) tensors on GPU
             total_c = n_ep * n_chunks
+            o_c = (
+                torch.from_numpy(obs_norm[:, :t_len]).to(dev).reshape(total_c, cfg.chunk_len, obs_norm.shape[-1])
+                if cfg.unfreeze_wm_encoder
+                else None
+            )
             z_c = z_all[:, :t_len].reshape(total_c, cfg.chunk_len, n_tokens, wm_cfg.model.d_token)
             g_c = torch.from_numpy(goal[:, :t_len]).to(dev).reshape(total_c, cfg.chunk_len, goal.shape[2], GOAL_FEATURE_DIM)
             h_c = torch.from_numpy(heard[:, :t_len]).to(dev).reshape(total_c, cfg.chunk_len, heard.shape[2], GOAL_FEATURE_DIM)
@@ -941,8 +960,9 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                     vf_loss_acc += float(vf_loss.item())
 
                     if not warmup_only and not stop_early:
+                        z_act_in = wm.encode(o_c[idx]) if (cfg.unfreeze_wm_encoder and o_c is not None) else z_c[idx]
                         new_logp, ent, new_mu = actor.evaluate_chunk(
-                            z_c[idx], g_c[idx], h_c[idx], tx_c[idx], h0_c[idx], as_c[idx]
+                            z_act_in, g_c[idx], h_c[idx], tx_c[idx], h0_c[idx], as_c[idx]
                         )
                         log_ratio = torch.clamp(new_logp - olp_c[idx], -10.0, 10.0)
                         ratio = torch.exp(log_ratio)
@@ -965,6 +985,8 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                             torch.nn.utils.clip_grad_norm_(actor.policy.parameters(), cfg.grad_clip_norm)
                             if not use_cosine_std:
                                 torch.nn.utils.clip_grad_norm_([actor.log_std], cfg.grad_clip_norm)
+                            if cfg.unfreeze_wm_encoder:
+                                torch.nn.utils.clip_grad_norm_(wm.encoder.parameters(), cfg.grad_clip_norm)
                             opt_actor.step()
 
                             pol_loss_acc += float(p_loss.item())
@@ -998,6 +1020,10 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
             )
 
             if it % cfg.eval_every_iters == 0 or it == cfg.iterations:
+                wm_cur_cpu = {k: v.detach().cpu().clone() for k, v in wm.state_dict().items()} if cfg.unfreeze_wm_encoder else wm_cpu_sd
+                if cfg.unfreeze_wm_encoder:
+                    wm_cpu.load_state_dict(wm_cur_cpu)
+                    wm_cpu.eval()
                 pol_eval = GoalConditionedTokenController(pol_cfg, wm_cfg.model.d_token)
                 pol_eval.load_state_dict({k: v.detach().cpu() for k, v in actor.policy.state_dict().items()})
                 pol_eval.eval()
@@ -1037,7 +1063,10 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                     best_score = comp
                     best_iter = it
                     best_entry = entry
-                    best_payload = _build_payload({k: v.detach().cpu().clone() for k, v in actor.policy.state_dict().items()})
+                    best_payload = _build_payload(
+                        {k: v.detach().cpu().clone() for k, v in actor.policy.state_dict().items()},
+                        wm_cur_cpu,
+                    )
                     torch.save(best_payload, out_dir / "controller_best.pt")
                     print(f"    [BEST i{it:02d}] score={best_score:.4f} -> saved controller_best.pt")
     finally:
@@ -1045,7 +1074,8 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
             pool.shutdown(wait=True)
 
     train_sec = round(time.perf_counter() - t_start, 2)
-    last_payload = _build_payload({k: v.detach().cpu() for k, v in actor.policy.state_dict().items()})
+    wm_final_cpu = {k: v.detach().cpu() for k, v in wm.state_dict().items()} if cfg.unfreeze_wm_encoder else wm_cpu_sd
+    last_payload = _build_payload({k: v.detach().cpu() for k, v in actor.policy.state_dict().items()}, wm_final_cpu)
     torch.save(last_payload, out_dir / "controller_last.pt")
     if cfg.select_best_checkpoint and best_payload is not None:
         torch.save(best_payload, out_dir / "controller.pt")
