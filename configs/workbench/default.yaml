@@ -6,7 +6,7 @@ corpus_config_path: "configs/data/midi_corpus.yaml"
 song_eval_config_path: "configs/eval/songs.yaml"
 listening_reward_config_path: "configs/listening/reward_base.yaml"
 controller_config_path: "configs/controller/exec_w01_ctrl06b_clean_polish.yaml"
-controller_checkpoint_path: "checkpoints/w01_ctrl06b_clean_polish/controller.pt"
+controller_checkpoint_path: "checkpoints/w01_ppo02_listening_v2/controller.pt"
 checkpoints_root: "checkpoints"
 web_dist_dir: "web/dist"
 
