@@ -24,6 +24,7 @@ class PolicyArchConfig:
     history_warmup_steps: int = 0
     use_pairwise_geom: bool = False
     geom_edge_dim: int = 5
+    use_heard_sound: bool = False
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,9 @@ class DynaConfig:
     hindsight_filter_clean: bool = False
     hindsight_min_retrigger_gap_sec: float = 0.08
     reset_wrist_jitter_m: float = 0.015
+    lr_min_ratio: float = 1.0
+    select_best_checkpoint: bool = False
+    best_eval_song_weight: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -82,6 +86,9 @@ class ImagLossConfig:
     wrist_dx_gain: float = 2.5
     strike_vel_target_thresh: float = 0.05
     strike_vel_smooth_beta: float = 0.05
+    use_acoustic_probes: bool = False
+    w_onset_hit: float = 0.0
+    w_onset_false: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -100,6 +107,10 @@ class ControllerConfig:
     critic: CriticConfig = CriticConfig()
     mpc: MPCConfig = MPCConfig()
     init_checkpoint_path: str = ""
+    listening_reward_config_path: str = ""
+    corpus_config_path: str = ""
+    corpus_mix_prob: float = 0.0
+    song_eval_config_path: str = ""
     source_path: str = ""
 
 
@@ -112,6 +123,12 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
     cr_r = raw.get("critic", {})
     critic_cfg = CriticConfig(
         enabled=bool(cr_r.get("enabled", False)),
+        distributional=bool(cr_r.get("distributional", False)),
+        use_heard_sound=bool(cr_r.get("use_heard_sound", False)),
+        num_bins=int(cr_r.get("num_bins", 51)),
+        vmin=float(cr_r.get("vmin", -5.0)),
+        vmax=float(cr_r.get("vmax", 5.0)),
+        warmup_rounds=int(cr_r.get("warmup_rounds", 0)),
         hidden_dim=int(cr_r.get("hidden_dim", 256)),
         goal_embed_dim=int(cr_r.get("goal_embed_dim", 64)),
         lr=float(cr_r.get("lr", 0.0005)),
@@ -161,6 +178,7 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
             history_warmup_steps=int(p.get("history_warmup_steps", 0)),
             use_pairwise_geom=bool(p.get("use_pairwise_geom", False)),
             geom_edge_dim=int(p.get("geom_edge_dim", 5)),
+            use_heard_sound=bool(p.get("use_heard_sound", False)),
         ),
         dyna=DynaConfig(
             seed=int(d["seed"]),
@@ -194,6 +212,9 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
             hindsight_filter_clean=bool(d.get("hindsight_filter_clean", False)),
             hindsight_min_retrigger_gap_sec=float(d.get("hindsight_min_retrigger_gap_sec", 0.08)),
             reset_wrist_jitter_m=float(d.get("reset_wrist_jitter_m", 0.015)),
+            lr_min_ratio=float(d.get("lr_min_ratio", 1.0)),
+            select_best_checkpoint=bool(d.get("select_best_checkpoint", False)),
+            best_eval_song_weight=float(d.get("best_eval_song_weight", 0.5)),
         ),
         imag_loss=ImagLossConfig(
             target_press_depth=float(il["target_press_depth"]),
@@ -215,9 +236,16 @@ def load_controller_config(path: str | Path) -> ControllerConfig:
             wrist_dx_gain=float(il.get("wrist_dx_gain", 2.5)),
             strike_vel_target_thresh=float(il.get("strike_vel_target_thresh", 0.05)),
             strike_vel_smooth_beta=float(il.get("strike_vel_smooth_beta", 0.05)),
+            use_acoustic_probes=bool(il.get("use_acoustic_probes", False)),
+            w_onset_hit=float(il.get("w_onset_hit", 0.0)),
+            w_onset_false=float(il.get("w_onset_false", 0.0)),
         ),
         critic=critic_cfg,
         mpc=mpc_cfg,
         init_checkpoint_path=str(raw.get("init_checkpoint_path", "")),
+        listening_reward_config_path=str(raw.get("listening_reward_config_path", "")),
+        corpus_config_path=str(raw.get("corpus_config_path", "")),
+        corpus_mix_prob=float(raw.get("corpus_mix_prob", 0.0)),
+        song_eval_config_path=str(raw.get("song_eval_config_path", "")),
         source_path=str(path),
     )

@@ -66,6 +66,9 @@ hand:
   reset_finger_noise_rad: 0.008
   tip_friction: [0.22, 0.004, 0.0001]
   tip_solref: [0.005, 1.0]
+  enable_inter_finger_collision: false
+  inter_finger_solref: [0.012, 1.0]
+  inter_finger_friction: [0.05, 0.002, 0.0001]
   wrist_actuators:
     x:     {kp: 280.0, kv: 26.0, force: 36.0, damping: 2.6, armature: 0.02}
     y:     {kp: 260.0, kv: 24.0, force: 30.0, damping: 2.4, armature: 0.02}
@@ -195,3 +198,11 @@ goal_horizon:
   black_key_rel_y_norm: 1.0
   white_key_rel_y_norm: 0.0
   past_grace_sec: 0.04
+
+heard_sound:
+  max_events: 8
+  echo_decay_sec: 0.25
+  max_since_onset_sec: 1.80
+  key_rel_x_scale_m: 0.1652
+  black_key_rel_y_norm: 1.0
+  white_key_rel_y_norm: 0.0

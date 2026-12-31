@@ -8,9 +8,10 @@
 - 输出：强类型不可变配置对象（dataclass），注入至 `src/` 与 `eval/`。
 
 ## 入口文件说明
-- `env/piano88_bio22.yaml`：88 键钢琴 + `bio22` 22-DoF 灵巧手物理与 `GoalHorizon` 参数。
-- `data/explore_base.yaml`、`data/primitives_base.yaml`：Stage A 探索与 Stage B 键盘原语配置。
-- `world_model/wm_mlp.yaml`、`world_model/wm_token_v4.yaml`：世界模型基线与实体解耦 Token 配置。
-- `controller/exec_coldstart.yaml`、`controller/exec_baseline.yaml`：控制器冷启与基线精修配置。
-- `eval/world_model.yaml`、`eval/primitives.yaml`：只读评测套件配置。
-- `workbench/default.yaml`：3D 具身键盘工作台服务端与实时随机原语推流配置。
+- `env/piano88_bio22.yaml`、`env/piano88_bio22_listening.yaml`：88 键钢琴 + `bio22` 物理、指间碰撞与声学编码参数。
+- `listening/reward_*.yaml`：三原则真实物理听觉回报权重配置。
+- `data/explore_*.yaml`、`data/primitives_base.yaml`、`data/midi_corpus.yaml`：Stage A 物理探索、Stage B 键盘原语与双手完整乐谱语料库配置。
+- `world_model/wm_mlp.yaml`、`world_model/wm_token_*.yaml`：世界模型、几何精度与声学探针配置。
+- `controller/exec_*.yaml`、`controller/ppo_*.yaml`：Stage B 潜空间想象与 Stage C 真实物理听觉 PPO 配置。
+- `eval/world_model.yaml`、`eval/primitives.yaml`、`eval/songs.yaml`：只读评测套件配置。
+- `workbench/default.yaml`：3D 具身键盘工作台服务端与实时推流配置。

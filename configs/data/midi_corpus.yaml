@@ -1,0 +1,119 @@
+# Unified Dual-Hand Piano Score Corpus & Online Augmentation Config
+# Preserves complete dual-hand scores (RH + LH) in raw MusicXML/MIDI and parsed NPZ cache.
+
+corpus_root: "data/midi_corpus"
+index_filename: "corpus_index.json"
+notes_filename: "corpus_notes.npz"
+env_config_path: "configs/env/piano88_bio22_listening.yaml"
+
+sources:
+  hanon_part1_dacapo:
+    enabled: true
+    url: "https://raw.githubusercontent.com/ya-luotao/dacapo/main/scripts/scales/hanon/part1/part1.json"
+    collection: "hanon"
+    default_bpm: 96.0
+    subdivision_beats: 0.25
+    closing_note_beats: 2.0
+    note_gate_ratio: 0.92
+    default_velocity: 0.65
+  opuslin_collections:
+    enabled: true
+    manifest_base_url: "https://raw.githubusercontent.com/fjswhl/opuslin/main/catalog/collections"
+    file_base_url: "https://opuslin.uk/api/catalog/files"
+    manifests:
+      - name: "exam-hanon-czerny599-open"
+        default_collection: "czerny_599"
+      - name: "exam-beyer-czerny299-open"
+        default_collection: "beyer_101"
+      - name: "exam-czerny299-complete-open"
+        default_collection: "czerny_299"
+      - name: "exam-sonatina-czerny849-open"
+        default_collection: "czerny_849"
+  asap_dataset:
+    enabled: true
+    metadata_url: "https://raw.githubusercontent.com/fosfrancesco/asap-dataset/master/metadata.csv"
+    raw_base_url: "https://raw.githubusercontent.com/fosfrancesco/asap-dataset/master"
+    collection: "asap"
+    max_pieces: 250
+  download_workers: 12
+  request_timeout_sec: 25
+
+parser:
+  default_bpm: 100.0
+  min_bpm: 40.0
+  max_bpm: 220.0
+  default_velocity: 0.62
+  min_note_duration_sec: 0.045
+  max_note_duration_sec: 4.0
+  same_pitch_release_gap_sec: 0.025
+  midi_hand_split_pitch: 60
+  midi_vel_divisor: 127.0
+  midi_ticks_per_beat: 480
+  dynamics_velocity_map:
+    ppp: 0.25
+    pp: 0.35
+    p: 0.46
+    mp: 0.56
+    mf: 0.65
+    f: 0.76
+    ff: 0.86
+    fff: 0.94
+
+split:
+  seed: 202701
+  eval_fraction: 0.12
+  min_eval_per_collection: 2
+  # Explicit canonical complete pieces reserved strictly for zero-shot evaluation & workbench playback
+  pinned_eval_ids:
+    - "hanon_no01"
+    - "hanon_no05"
+    - "hanon_no21"
+    - "hanon_no39"
+    - "beyer_op101_012"
+    - "beyer_op101_045"
+    - "beyer_op101_080"
+    - "czerny_op599_011"
+    - "czerny_op599_038"
+    - "czerny_op599_068"
+    - "czerny_op849_001"
+    - "czerny_op849_008"
+    - "beethoven_anh5_1_1"
+    - "asap_bach_prelude_bwv_846"
+    - "asap_mozart_piano_sonatas_11_1"
+
+sampling:
+  hand: "right"  # "right" | "left" | "both"
+  lead_in_sec: 0.35
+  tail_sec: 0.45
+  duration_sec: 6.5
+  min_notes_in_window: 6
+  midi_range: [48, 84]
+  white_keys_only: true
+  # If a piece has black keys when white_keys_only=true, we either filter to pure-white windows
+  # or allow diatonic-snapped white-key windows up to max_black_ratio_before_snap.
+  allow_white_key_diatonic_snap: false
+  max_black_ratio_in_window: 0.0
+  max_polyphony: 3
+  max_chord_span_semitones: 9
+  simultaneous_onset_tol_sec: 0.025
+  collection_weights:
+    hanon: 0.28
+    beyer_101: 0.24
+    czerny_599: 0.22
+    czerny_849: 0.08
+    czerny_299: 0.05
+    sonatina: 0.05
+    asap: 0.08
+
+augmentation:
+  enabled: true
+  # "diatonic_white" shifts along C-major white keys (preserves white-key constraint);
+  # "chromatic" shifts by integer semitones.
+  transpose_mode: "diatonic_white"
+  transpose_steps_range: [-5, 5]
+  tempo_scale_range: [0.70, 1.25]
+  velocity_scale_range: [0.78, 1.22]
+  velocity_shift_range: [-0.10, 0.10]
+  velocity_jitter_std: 0.04
+  velocity_clip: [0.22, 0.94]
+  min_note_duration_sec: 0.05

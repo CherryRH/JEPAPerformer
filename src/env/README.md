@@ -10,4 +10,4 @@
 ## 入口文件说明
 - `config.py`：YAML 环境配置加载器与强类型 dataclass 定义。
 - `scene.py`：88 键与 `bio22` 手部 MJCF 生成器、`22D` 动作解码及自然悬停姿态反解。
-- `piano88.py`：`Piano88Bio22Env` 主仿真类（含 `snapshot()` / `restore()`）。
+- `piano88.py`：`Piano88Bio22Env` 主仿真类（含 `snapshot()` / `restore()` 与实时 `encode_heard_sound()`）。

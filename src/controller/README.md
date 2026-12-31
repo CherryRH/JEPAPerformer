@@ -1,15 +1,16 @@
 # src/controller
 
 ## 模块职责
-基于 Stage A 实体解耦世界模型，实现消费通用 `GoalHorizon` 连续指令的具身灵巧手执行与衔接控制器，融合 Twin-Q 真实物理反馈 Critic、前置 Hindsight 锚定与测试期在线 Latent MPC 规划。
+Stage B/C 具身演奏控制器：在 JEPA 世界模型潜空间想象冷启后，通过真实 MuJoCo 物理的纯听觉 PPO（支持非对称特权 Critic、解耦 KL/Value 更新与余弦探索退火）完成毫米级精细控制。
 
 ## 核心输入/输出契约
-- 输入：世界模型实体 Token `Z_t (B, 21, d_token)`、`GoalHorizon (B, 8, 7)`、精确指尖坐标 `tip_x_norm` 及逐肢体 GRU 隐状态。
-- 输出：5 指完全独立动作头输出的 `22D` 归一化动作 `[-1, 1]^22` 与更新后的 GRU 隐状态。
+- 输入：世界模型 21-Token 潜状态 `Z_t`、`GoalHorizon` `(8, 7)` 与 `HeardSound` `(8, 7)` 声学事件流，以及 `ControllerConfig` / `PPOConfig`；训练期 Critic 可选接收仿真器 `14D` 特权状态。
+- 输出：22 维归一化执行动作 `[-1, 1]^22` 与 `controller.pt` 检查点。
 
 ## 入口文件说明
-- `config.py`：控制器、Critic、MPC 与 Dyna 训练 YAML 加载器。
-- `policy.py`：`GoalConditionedTokenController`（6D Pairwise 几何注意力 + 逐肢体 GRU + 5 指独立头）。
-- `critic.py`：`TwinQLatentCritic`（基于真实 MuJoCo 物理奖励训练的潜空间双 Q 网络）。
-- `mpc.py`：`LatentMPCPlanner`（推理期多候选潜空间推演 + Critic 重排规划器）。
-- `train.py`：Dyna 采样、WM 协同适应、Hindsight 锚定、Critic 与潜空间想象混合训练 CLI。
+- `policy.py`：`GoalConditionedTokenController`（含 `Goal ↔ Heard` 听觉残差注意力、几何边偏置与五指独立头）。
+- `critic.py`：Symlog Two-Hot 分布式 Twin-Q 潜空间价值网络。
+- `mpc.py`：测试期潜空间 MPPI 在线规划器。
+- `train.py`：Stage B Dyna 可微潜空间想象与听觉自模仿训练入口。
+- `ppo.py`：Stage C 真实 MuJoCo 物理多进程循环 PPO（支持冻结或小学习率解冻世界模型编码器及非对称特权 Critic）训练入口。
+- `config.py`：Stage B YAML 配置加载器。

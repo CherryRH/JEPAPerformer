@@ -19,6 +19,13 @@ class WMArchConfig:
     n_heads: int
     ffn_mult: int
     dropout: float
+    predict_acoustic_events: bool = False
+    use_geom_bias: bool = False
+    use_mlp_probes: bool = False
+    use_wrist_broadcast: bool = False
+    white_pitch_m: float = 0.0236
+    geom_scale_m: float = 0.05
+    key_rel_x_scale_m: float = 0.1652
 
 
 @dataclass(frozen=True)
@@ -54,6 +61,11 @@ class WMLossConfig:
     tip_pos_beta: float
     w_probe_h0: float
     horizon_decay: float
+    w_tip_sep: float = 0.0
+    w_onset: float = 0.0
+    onset_pos_weight: float = 12.0
+    w_ringing: float = 0.0
+    ringing_pos_weight: float = 4.0
 
 
 @dataclass(frozen=True)
@@ -92,6 +104,13 @@ def load_world_model_config(path: str | Path) -> WorldModelConfig:
             n_heads=int(m["n_heads"]),
             ffn_mult=int(m["ffn_mult"]),
             dropout=float(m["dropout"]),
+            predict_acoustic_events=bool(m.get("predict_acoustic_events", False)),
+            use_geom_bias=bool(m.get("use_geom_bias", False)),
+            use_mlp_probes=bool(m.get("use_mlp_probes", False)),
+            use_wrist_broadcast=bool(m.get("use_wrist_broadcast", False)),
+            white_pitch_m=float(m.get("white_pitch_m", 0.0236)),
+            geom_scale_m=float(m.get("geom_scale_m", 0.05)),
+            key_rel_x_scale_m=float(m.get("key_rel_x_scale_m", 0.1652)),
         ),
         train=WMTrainConfig(
             seed=int(t["seed"]),
@@ -123,5 +142,10 @@ def load_world_model_config(path: str | Path) -> WorldModelConfig:
             tip_pos_beta=float(lo["tip_pos_beta"]),
             w_probe_h0=float(lo["w_probe_h0"]),
             horizon_decay=float(lo["horizon_decay"]),
+            w_tip_sep=float(lo.get("w_tip_sep", 0.0)),
+            w_onset=float(lo.get("w_onset", 0.0)),
+            onset_pos_weight=float(lo.get("onset_pos_weight", 12.0)),
+            w_ringing=float(lo.get("w_ringing", 0.0)),
+            ringing_pos_weight=float(lo.get("ringing_pos_weight", 4.0)),
         ),
     )

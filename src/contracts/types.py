@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 
 GOAL_FEATURE_DIM = 7
+HEARD_FEATURE_DIM = 7
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,29 @@ class GoalHorizonConfig:
     black_key_rel_y_norm: float
     white_key_rel_y_norm: float
     past_grace_sec: float
+
+
+@dataclass(frozen=True)
+class HeardSoundConfig:
+    """Explicit configuration for encoding real physical piano sounds into symmetric event tokens."""
+
+    max_events: int
+    echo_decay_sec: float
+    max_since_onset_sec: float
+    key_rel_x_scale_m: float
+    black_key_rel_y_norm: float
+    white_key_rel_y_norm: float
+
+
+@dataclass(frozen=True)
+class SoundEventRecord:
+    """Active or recently released physical note heard from the piano."""
+
+    key_index: int
+    midi: int
+    onset_sec: float
+    velocity: float
+    release_sec: float | None = None
 
 
 @dataclass(frozen=True)
@@ -160,6 +184,67 @@ def encode_goal_horizon(
         out[slot_idx, 3] = float(np.clip(cmd.target_velocity, 0.0, 1.0))
         out[slot_idx, 4] = float(np.clip(dt_onset / cfg.lookahead_sec, -1.0, 1.0))
         out[slot_idx, 5] = float(np.clip(rem_hold / cfg.max_hold_sec, 0.0, 1.0))
+        out[slot_idx, 6] = 1.0
+
+    return out
+
+
+def encode_heard_sound(
+    records: list[SoundEventRecord],
+    current_time: float,
+    wrist_x: float,
+    key_x_table: np.ndarray,
+    key_is_black: np.ndarray,
+    cfg: HeardSoundConfig,
+) -> np.ndarray:
+    """Encode active and recently released physical SoundEventRecords into a (max_events, 7) tensor.
+
+    Symmetric to encode_goal_horizon() in the same wrist-centric equivariant frame:
+      [0] key_rel_x_norm        : (key_x - wrist_x) / key_rel_x_scale_m
+      [1] key_rel_y_norm        : black_key_rel_y_norm or white_key_rel_y_norm
+      [2] is_black              : 1.0 if black key else 0.0
+      [3] heard_velocity        : clipped to [0, 1]
+      [4] time_since_onset_norm : clip(current_time - onset_sec, 0, max_since_onset_sec) / max_since_onset_sec
+      [5] ringing_or_echo       : 1.0 while ringing, linear decay to 0.0 over echo_decay_sec after release
+      [6] valid_mask            : 1.0 if slot occupied else 0.0
+    """
+    out = np.zeros((cfg.max_events, HEARD_FEATURE_DIM), dtype=np.float32)
+
+    audible: list[tuple[int, float, float, SoundEventRecord]] = []
+    for rec in records:
+        if rec.onset_sec > current_time:
+            continue
+        if rec.release_sec is None:
+            sustain = 1.0
+            priority_group = 0
+            recency_key = -rec.onset_sec
+        else:
+            dt_rel = current_time - rec.release_sec
+            if dt_rel < 0.0:
+                sustain = 1.0
+                priority_group = 0
+                recency_key = -rec.onset_sec
+            elif dt_rel >= cfg.echo_decay_sec or cfg.echo_decay_sec <= 0.0:
+                continue
+            else:
+                sustain = float(1.0 - dt_rel / cfg.echo_decay_sec)
+                priority_group = 1
+                recency_key = -rec.release_sec
+        audible.append((priority_group, recency_key, sustain, rec))
+
+    audible.sort(key=lambda item: (item[0], item[1], item[3].key_index))
+
+    for slot_idx, (_, _, sustain, rec) in enumerate(audible[: cfg.max_events]):
+        kx = float(key_x_table[rec.key_index])
+        is_blk = bool(key_is_black[rec.key_index])
+        since_onset = max(0.0, current_time - rec.onset_sec)
+
+        out[slot_idx, 0] = float((kx - wrist_x) / cfg.key_rel_x_scale_m)
+        out[slot_idx, 1] = cfg.black_key_rel_y_norm if is_blk else cfg.white_key_rel_y_norm
+        out[slot_idx, 2] = 1.0 if is_blk else 0.0
+        out[slot_idx, 3] = float(np.clip(rec.velocity, 0.0, 1.0))
+        out[slot_idx, 4] = float(np.clip(since_onset / cfg.max_since_onset_sec, 0.0, 1.0))
+        out[slot_idx, 5] = float(np.clip(sustain, 0.0, 1.0))
         out[slot_idx, 6] = 1.0
 
     return out

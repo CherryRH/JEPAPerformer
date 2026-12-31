@@ -8,7 +8,15 @@ from typing import Any
 import mujoco
 import numpy as np
 
-from src.contracts.types import KeyStrokeCommand, NoteEvent, ObsLayout, StepResult, encode_goal_horizon
+from src.contracts.types import (
+    KeyStrokeCommand,
+    NoteEvent,
+    ObsLayout,
+    SoundEventRecord,
+    StepResult,
+    encode_goal_horizon,
+    encode_heard_sound,
+)
 from src.env.config import DEFAULT_ENV_CONFIG_PATH, EnvConfig, load_env_config
 from src.env.scene import (
     FINGER_JOINT_NAMES,
@@ -64,6 +72,9 @@ class Piano88Bio22Env:
         self._tip_geom_ids = [mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, n) for n in TIP_GEOM_NAMES]
         self._tip_site_ids = [mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_SITE, n) for n in TIP_SITE_NAMES]
         self._tip_geom_to_finger = {gid: idx for idx, gid in enumerate(self._tip_geom_ids)}
+        self._key_geom_ids = {
+            mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, f"g_key_{k.index}") for k in self.keys
+        }
 
         self.act_dim = int(self.model.nu)
         self.action_low = self.model.actuator_ctrlrange[:, 0].astype(np.float32)
@@ -83,6 +94,7 @@ class Piano88Bio22Env:
         self._last_ctrl = self._rest_action.copy()
         self._prev_tip_z = np.zeros(5, dtype=np.float32)
         self._last_tip_z_vel = np.zeros(5, dtype=np.float32)
+        self._sound_records: list[SoundEventRecord] = []
 
         self._scene_descriptor = self._extract_scene_descriptor()
         self.reset()
@@ -120,11 +132,24 @@ class Piano88Bio22Env:
         wx = float(self.get_wrist_qpos()[0]) if wrist_x is None else float(wrist_x)
         return encode_goal_horizon(commands, t, wx, self.key_x, self.key_is_black, self.cfg.goal_horizon)
 
+    def get_sound_records(self) -> list[SoundEventRecord]:
+        return list(self._sound_records)
+
+    def encode_heard_sound(
+        self,
+        current_time: float | None = None,
+        wrist_x: float | None = None,
+    ) -> np.ndarray:
+        t = float(self.data.time) if current_time is None else float(current_time)
+        wx = float(self.get_wrist_qpos()[0]) if wrist_x is None else float(wrist_x)
+        return encode_heard_sound(self._sound_records, t, wx, self.key_x, self.key_is_black, self.cfg.heard_sound)
+
     def reset(self, seed: int | None = None, initial_wrist_x: float | None = None) -> np.ndarray:
         mujoco.mj_resetData(self.model, self.data)
         self._key_pressed[:] = False
         self._key_peak_vel[:] = 0.0
         self._last_finger_forces[:] = 0.0
+        self._sound_records.clear()
 
         lo_clip, hi_clip = self.cfg.hand.wrist_reset_clip
         wx = self._default_wrist_x if initial_wrist_x is None else float(np.clip(initial_wrist_x, lo_clip, hi_clip))
@@ -169,6 +194,7 @@ class Piano88Bio22Env:
             self._detect_substep_events(note_events)
             self._accumulate_contact_forces(peak_forces)
 
+        self._update_sound_records(note_events, float(self.data.time))
         self._last_finger_forces = peak_forces
         tip_pos = self.get_tip_positions()
         cur_tip_z = tip_pos[:, 2].astype(np.float32)
@@ -205,6 +231,7 @@ class Piano88Bio22Env:
             "last_ctrl": self._last_ctrl.copy(),
             "prev_tip_z": self._prev_tip_z.copy(),
             "last_tip_z_vel": self._last_tip_z_vel.copy(),
+            "sound_records": list(self._sound_records),
         }
 
     def restore(self, snap: dict[str, Any]) -> None:
@@ -218,6 +245,7 @@ class Piano88Bio22Env:
         self._last_ctrl[:] = snap["last_ctrl"]
         self._prev_tip_z[:] = snap["prev_tip_z"]
         self._last_tip_z_vel[:] = snap["last_tip_z_vel"]
+        self._sound_records = list(snap.get("sound_records", ()))
         mujoco.mj_forward(self.model, self.data)
 
     def _calibrate_strike_velocity(self, raw_speed: float) -> float:
@@ -275,18 +303,67 @@ class Piano88Bio22Env:
                         )
                     )
 
+    def _update_sound_records(self, note_events: list[NoteEvent], now_sec: float) -> None:
+        for ev in note_events:
+            if ev.type == "note_on":
+                # Close any lingering open record for the same key before appending the new strike
+                for idx in range(len(self._sound_records) - 1, -1, -1):
+                    rec = self._sound_records[idx]
+                    if rec.key_index == ev.key_index and rec.release_sec is None:
+                        self._sound_records[idx] = SoundEventRecord(
+                            key_index=rec.key_index,
+                            midi=rec.midi,
+                            onset_sec=rec.onset_sec,
+                            velocity=rec.velocity,
+                            release_sec=ev.time,
+                        )
+                        break
+                self._sound_records.append(
+                    SoundEventRecord(
+                        key_index=ev.key_index,
+                        midi=ev.midi,
+                        onset_sec=ev.time,
+                        velocity=ev.velocity,
+                        release_sec=None,
+                    )
+                )
+            elif ev.type == "note_off":
+                for idx in range(len(self._sound_records) - 1, -1, -1):
+                    rec = self._sound_records[idx]
+                    if rec.key_index == ev.key_index and rec.release_sec is None:
+                        self._sound_records[idx] = SoundEventRecord(
+                            key_index=rec.key_index,
+                            midi=rec.midi,
+                            onset_sec=rec.onset_sec,
+                            velocity=rec.velocity,
+                            release_sec=ev.time,
+                        )
+                        break
+
+        echo_sec = self.cfg.heard_sound.echo_decay_sec
+        self._sound_records = [
+            rec
+            for rec in self._sound_records
+            if rec.release_sec is None or (now_sec - rec.release_sec) < echo_sec
+        ]
+
     def _accumulate_contact_forces(self, peak_forces: np.ndarray) -> None:
         wrench = np.zeros(6, dtype=np.float64)
         for ci in range(self.data.ncon):
             c = self.data.contact[ci]
-            f_idx = self._tip_geom_to_finger.get(int(c.geom1))
-            if f_idx is None:
-                f_idx = self._tip_geom_to_finger.get(int(c.geom2))
-            if f_idx is not None:
-                mujoco.mj_contactForce(self.model, self.data, ci, wrench)
-                nf = float(abs(wrench[0]))
-                if nf > peak_forces[f_idx]:
-                    peak_forces[f_idx] = nf
+            g1, g2 = int(c.geom1), int(c.geom2)
+            f1 = self._tip_geom_to_finger.get(g1)
+            f2 = self._tip_geom_to_finger.get(g2)
+            if f1 is not None and g2 in self._key_geom_ids:
+                f_idx = f1
+            elif f2 is not None and g1 in self._key_geom_ids:
+                f_idx = f2
+            else:
+                continue
+            mujoco.mj_contactForce(self.model, self.data, ci, wrench)
+            nf = float(abs(wrench[0]))
+            if nf > peak_forces[f_idx]:
+                peak_forces[f_idx] = nf
 
     def _get_obs(self) -> np.ndarray:
         on = self.cfg.obs_norm

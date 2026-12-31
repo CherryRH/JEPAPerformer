@@ -8,7 +8,7 @@ from typing import Any
 
 import yaml
 
-from src.contracts.types import GoalHorizonConfig
+from src.contracts.types import GoalHorizonConfig, HeardSoundConfig
 
 DEFAULT_ENV_CONFIG_PATH = Path("configs/env/piano88_bio22.yaml")
 
@@ -119,6 +119,9 @@ class HandConfig:
     thumb: ThumbConfig
     fingers_4: tuple[Finger4Spec, ...]
     finger4_actuators: dict[str, ActuatorSpec]
+    enable_inter_finger_collision: bool = False
+    inter_finger_solref: tuple[float, float] = (0.012, 1.0)
+    inter_finger_friction: tuple[float, float, float] = (0.05, 0.002, 0.0001)
 
 
 @dataclass(frozen=True)
@@ -165,6 +168,7 @@ class EnvConfig:
     action_decode: ActionDecodeConfig
     obs_norm: ObsNormConfig
     goal_horizon: GoalHorizonConfig
+    heard_sound: HeardSoundConfig
 
 
 def _t2(vals: list[float]) -> tuple[float, float]:
@@ -289,6 +293,9 @@ def load_env_config(path: str | Path = DEFAULT_ENV_CONFIG_PATH) -> EnvConfig:
         thumb=thumb,
         fingers_4=fingers_4,
         finger4_actuators={k: _parse_actuator(v) for k, v in h_r["finger4_actuators"].items()},
+        enable_inter_finger_collision=bool(h_r.get("enable_inter_finger_collision", False)),
+        inter_finger_solref=_t2(h_r["inter_finger_solref"]) if "inter_finger_solref" in h_r else (0.012, 1.0),
+        inter_finger_friction=_t3(h_r["inter_finger_friction"]) if "inter_finger_friction" in h_r else (0.05, 0.002, 0.0001),
     )
 
     ad_r = raw["action_decode"]
@@ -333,6 +340,16 @@ def load_env_config(path: str | Path = DEFAULT_ENV_CONFIG_PATH) -> EnvConfig:
         past_grace_sec=float(gh_r["past_grace_sec"]),
     )
 
+    hs_r = raw.get("heard_sound", {})
+    heard_sound = HeardSoundConfig(
+        max_events=int(hs_r.get("max_events", goal_horizon.max_events)),
+        echo_decay_sec=float(hs_r.get("echo_decay_sec", 0.25)),
+        max_since_onset_sec=float(hs_r.get("max_since_onset_sec", goal_horizon.max_hold_sec)),
+        key_rel_x_scale_m=float(hs_r.get("key_rel_x_scale_m", goal_horizon.key_rel_x_scale_m)),
+        black_key_rel_y_norm=float(hs_r.get("black_key_rel_y_norm", goal_horizon.black_key_rel_y_norm)),
+        white_key_rel_y_norm=float(hs_r.get("white_key_rel_y_norm", goal_horizon.white_key_rel_y_norm)),
+    )
+
     return EnvConfig(
         simulation=sim,
         keyboard=kb,
@@ -341,4 +358,5 @@ def load_env_config(path: str | Path = DEFAULT_ENV_CONFIG_PATH) -> EnvConfig:
         action_decode=action_decode,
         obs_norm=obs_norm,
         goal_horizon=goal_horizon,
+        heard_sound=heard_sound,
     )
