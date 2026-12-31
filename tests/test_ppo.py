@@ -46,7 +46,7 @@ def test_stochastic_policy_chunk_eval_and_value_net() -> None:
     vnet = ListeningValueNet(d_token=32, goal_dim=7, hidden_dim=64, goal_embed_dim=24, use_heard_sound=True)
 
     bsz, length = 3, 5
-    z_c = torch.randn(bsz, length, 6, 32)
+    z_c = torch.randn(bsz, length, 21, 32)
     g_c = torch.randn(bsz, length, 8, 7)
     h_c = torch.randn(bsz, length, 8, 7)
     tx_c = torch.randn(bsz, length, 5)

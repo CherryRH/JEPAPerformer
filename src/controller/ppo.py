@@ -155,7 +155,7 @@ class ListeningValueNet(nn.Module):
             if use_heard_sound
             else None
         )
-        in_dim = 6 * d_token + goal_embed_dim * (2 if use_heard_sound else 1)
+        in_dim = 7 * d_token + goal_embed_dim * (2 if use_heard_sound else 1)
         self.mlp = nn.Sequential(
             nn.Linear(in_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -177,14 +177,15 @@ class ListeningValueNet(nn.Module):
         goal_horizon: torch.Tensor,
         heard_sound: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        z_flat = z_seq.reshape(z_seq.shape[0], -1)
+        z_body = z_seq[:, :6].reshape(z_seq.shape[0], -1)
+        z_keys = z_seq[:, 6:].mean(dim=1) if z_seq.shape[1] > 6 else torch.zeros_like(z_seq[:, 0])
         g_pool = self._pool_events(self.goal_proj, goal_horizon)
         if self.use_heard_sound and self.heard_proj is not None:
             h_in = heard_sound if heard_sound is not None else torch.zeros_like(goal_horizon)
             h_pool = self._pool_events(self.heard_proj, h_in)
-            feat = torch.cat([z_flat, g_pool, h_pool], dim=-1)
+            feat = torch.cat([z_body, z_keys, g_pool, h_pool], dim=-1)
         else:
-            feat = torch.cat([z_flat, g_pool], dim=-1)
+            feat = torch.cat([z_body, z_keys, g_pool], dim=-1)
         return self.mlp(feat).squeeze(-1)
 
 
@@ -692,7 +693,9 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                     vb = value_net(zb, goal_flat[s_i : s_i + enc_bs], heard_flat[s_i : s_i + enc_bs])
                     z_parts.append(zb)
                     v_parts.append(vb)
-                z_all = torch.cat(z_parts, dim=0).reshape(n_ep, t_len + 1, 6, wm_cfg.model.d_token)
+                z_cat = torch.cat(z_parts, dim=0)
+                n_tokens = int(z_cat.shape[1])
+                z_all = z_cat.reshape(n_ep, t_len + 1, n_tokens, wm_cfg.model.d_token)
                 v_all_np = torch.cat(v_parts, dim=0).reshape(n_ep, t_len + 1).cpu().numpy()
 
             adv_np, ret_np = compute_gae(rewards, v_all_np, cfg.gamma, cfg.gae_lambda)
@@ -700,7 +703,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
 
             # Reshape into (N * C, chunk_len, ...) tensors on GPU
             total_c = n_ep * n_chunks
-            z_c = z_all[:, :t_len].reshape(total_c, cfg.chunk_len, 6, wm_cfg.model.d_token)
+            z_c = z_all[:, :t_len].reshape(total_c, cfg.chunk_len, n_tokens, wm_cfg.model.d_token)
             g_c = torch.from_numpy(goal[:, :t_len]).to(dev).reshape(total_c, cfg.chunk_len, goal.shape[2], GOAL_FEATURE_DIM)
             h_c = torch.from_numpy(heard[:, :t_len]).to(dev).reshape(total_c, cfg.chunk_len, heard.shape[2], GOAL_FEATURE_DIM)
             tx_c = torch.from_numpy(tip_x).to(dev).reshape(total_c, cfg.chunk_len, 5)
@@ -744,7 +747,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                     if len(idx) < 4:
                         continue
                     # Value update
-                    zv = z_c[idx].reshape(-1, 6, wm_cfg.model.d_token)
+                    zv = z_c[idx].reshape(-1, n_tokens, wm_cfg.model.d_token)
                     gv = g_c[idx].reshape(-1, g_c.shape[2], GOAL_FEATURE_DIM)
                     hv = h_c[idx].reshape(-1, h_c.shape[2], GOAL_FEATURE_DIM)
                     v_pred = value_net(zv, gv, hv).reshape(len(idx), cfg.chunk_len)
