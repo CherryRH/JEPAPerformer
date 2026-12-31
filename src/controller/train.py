@@ -454,11 +454,21 @@ def _synthesize_imagined_heard_tokens(
     key_x_norm: torch.Tensor,
     key_is_black: torch.Tensor,
     max_events: int,
+    key_on_threshold: float = 0.56,
+    prev_depths: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Convert imagined WM acoustic probes (detached) into symmetric (B, max_events, 7) HeardSound tokens."""
-    ring_p = probes["local_ringing_prob"].detach()  # (B, 15)
-    on_p = probes["local_onset_prob"].detach()      # (B, 15)
-    svel = probes["local_strike_vel"].detach()      # (B, 15)
+    """Convert imagined WM probes (detached) into symmetric (B, max_events, 7) HeardSound tokens."""
+    if "local_ringing_prob" in probes and "local_onset_prob" in probes:
+        ring_p = probes["local_ringing_prob"].detach()  # (B, 15)
+        on_p = probes["local_onset_prob"].detach()      # (B, 15)
+    else:
+        cur_d = probes["local_depths"].detach()         # (B, 15)
+        ring_p = (cur_d >= key_on_threshold).float()
+        if prev_depths is not None:
+            on_p = ((cur_d >= key_on_threshold) & (prev_depths < key_on_threshold)).float()
+        else:
+            on_p = torch.zeros_like(ring_p)
+    svel = probes["local_strike_vel"].detach()          # (B, 15)
     score = torch.maximum(ring_p, on_p)
     bsz, n_keys = score.shape
     k = min(max_events, n_keys)
@@ -506,6 +516,7 @@ def compute_imagination_loss(
     local_key_is_black0: torch.Tensor | None = None,
     critic: TwinQLatentCritic | None = None,
     w_policy_q: float = 0.0,
+    key_on_threshold: float = 0.56,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Differentiable H-step latent imagination loss optimizing GoalConditionedTokenController."""
     bsz, horizon, _, _ = goal_seq.shape
@@ -548,6 +559,11 @@ def compute_imagination_loss(
     abd_indices = (5, 7, 10, 13, 16, 19)
     cur_heard: torch.Tensor | None = heard0 if policy.use_heard_sound else None
     max_heard_ev = heard0.shape[1] if heard0 is not None else goal_seq.shape[2]
+    prev_depth_det: torch.Tensor | None = (
+        wm.predict_probes(z)["local_depths"].detach()
+        if (policy.use_heard_sound and local_key_x_norm0 is not None and local_key_is_black0 is not None)
+        else None
+    )
     q_val_t = torch.tensor(0.0, device=device)
 
     for h in range(horizon):
@@ -567,11 +583,18 @@ def compute_imagination_loss(
 
         if (
             policy.use_heard_sound
-            and "local_ringing_prob" in probes
             and local_key_x_norm0 is not None
             and local_key_is_black0 is not None
         ):
-            cur_heard = _synthesize_imagined_heard_tokens(probes, local_key_x_norm0, local_key_is_black0, max_heard_ev)
+            cur_heard = _synthesize_imagined_heard_tokens(
+                probes,
+                local_key_x_norm0,
+                local_key_is_black0,
+                max_heard_ev,
+                key_on_threshold=key_on_threshold,
+                prev_depths=prev_depth_det,
+            )
+            prev_depth_det = probes["local_depths"].detach()
 
         pred_d = probes["local_depths"]
         td = target_depths[:, h]
@@ -1132,6 +1155,7 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                     local_key_x_norm0=kx0, local_key_is_black0=kb0,
                     critic=critic if use_critic_for_actor else None,
                     w_policy_q=cfg.critic.w_policy_q if use_critic_for_actor else 0.0,
+                    key_on_threshold=env_cfg.keyboard.key_on_threshold,
                 )
                 opt_pol.zero_grad()
                 loss.backward()
