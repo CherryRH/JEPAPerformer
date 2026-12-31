@@ -1,0 +1,893 @@
+"""Stage C Real-Physics Listening-First Recurrent PPO fine-tuner for JEPA-pretrained controllers."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import time
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import yaml
+
+from eval.primitive_eval import evaluate_controller, load_primitive_eval_config
+from eval.song_eval import evaluate_controller_on_songs, load_song_eval_config
+from src.contracts import GOAL_FEATURE_DIM
+from src.controller.config import PolicyArchConfig
+from src.controller.policy import GoalConditionedTokenController
+from src.data.midi_corpus import DualHandCorpus, load_midi_corpus_config
+from src.env import Piano88Bio22Env, get_rest_normalized_action, load_env_config
+from src.listening import ObsAcousticTracker, compute_listening_reward, load_listening_reward_config
+from src.world_model.config import load_world_model_config
+from src.world_model.models import build_world_model
+from src.world_model.train import select_device
+
+
+@dataclass(frozen=True)
+class PPOConfig:
+    exp_name: str
+    env_config_path: str
+    wm_config_path: str
+    init_checkpoint_path: str
+    corpus_config_path: str
+    eval_config_path: str
+    song_eval_config_path: str
+    listening_reward_config_path: str
+    checkpoint_dir: str
+    seed: int
+    iterations: int
+    episodes_per_iter: int
+    episode_duration_sec: float
+    workers: int
+    reset_wrist_jitter_m: float
+    init_action_std: float
+    min_action_std: float
+    max_action_std: float
+    gamma: float
+    gae_lambda: float
+    clip_eps: float
+    vf_clip_eps: float
+    ppo_epochs: int
+    chunk_len: int
+    batch_chunks: int
+    policy_lr: float
+    value_lr: float
+    lr_min_ratio: float
+    entropy_coef: float
+    value_coef: float
+    kl_to_ref_coef: float
+    target_kl: float
+    grad_clip_norm: float
+    value_warmup_iters: int
+    value_hidden_dim: int
+    value_goal_embed_dim: int
+    eval_every_iters: int
+    select_best_checkpoint: bool
+    best_eval_song_weight: float
+    run_primitive_eval: bool
+    source_path: str = ""
+
+
+def load_ppo_config(path: str | Path) -> PPOConfig:
+    p = Path(path)
+    with p.open("r", encoding="utf-8") as f:
+        raw = yaml.safe_load(f)
+    r = raw["rollout"]
+    o = raw["ppo"]
+    e = raw["eval"]
+    return PPOConfig(
+        exp_name=str(raw["exp_name"]),
+        env_config_path=str(raw["env_config_path"]),
+        wm_config_path=str(raw["wm_config_path"]),
+        init_checkpoint_path=str(raw["init_checkpoint_path"]),
+        corpus_config_path=str(raw["corpus_config_path"]),
+        eval_config_path=str(raw["eval_config_path"]),
+        song_eval_config_path=str(raw["song_eval_config_path"]),
+        listening_reward_config_path=str(raw["listening_reward_config_path"]),
+        checkpoint_dir=str(raw["checkpoint_dir"]),
+        seed=int(r["seed"]),
+        iterations=int(r["iterations"]),
+        episodes_per_iter=int(r["episodes_per_iter"]),
+        episode_duration_sec=float(r["episode_duration_sec"]),
+        workers=int(r["workers"]),
+        reset_wrist_jitter_m=float(r["reset_wrist_jitter_m"]),
+        init_action_std=float(o["init_action_std"]),
+        min_action_std=float(o["min_action_std"]),
+        max_action_std=float(o["max_action_std"]),
+        gamma=float(o["gamma"]),
+        gae_lambda=float(o["gae_lambda"]),
+        clip_eps=float(o["clip_eps"]),
+        vf_clip_eps=float(o["vf_clip_eps"]),
+        ppo_epochs=int(o["ppo_epochs"]),
+        chunk_len=int(o["chunk_len"]),
+        batch_chunks=int(o["batch_chunks"]),
+        policy_lr=float(o["policy_lr"]),
+        value_lr=float(o["value_lr"]),
+        lr_min_ratio=float(o["lr_min_ratio"]),
+        entropy_coef=float(o["entropy_coef"]),
+        value_coef=float(o["value_coef"]),
+        kl_to_ref_coef=float(o["kl_to_ref_coef"]),
+        target_kl=float(o["target_kl"]),
+        grad_clip_norm=float(o["grad_clip_norm"]),
+        value_warmup_iters=int(o["value_warmup_iters"]),
+        value_hidden_dim=int(o["value_hidden_dim"]),
+        value_goal_embed_dim=int(o["value_goal_embed_dim"]),
+        eval_every_iters=int(e["eval_every_iters"]),
+        select_best_checkpoint=bool(e["select_best_checkpoint"]),
+        best_eval_song_weight=float(e["best_eval_song_weight"]),
+        run_primitive_eval=bool(e["run_primitive_eval"]),
+        source_path=str(p.as_posix()),
+    )
+
+
+class ListeningValueNet(nn.Module):
+    """State value estimator V(Z, G, H) operating on frozen JEPA latent tokens + Goal & Heard sound."""
+
+    def __init__(
+        self,
+        d_token: int,
+        goal_dim: int,
+        hidden_dim: int,
+        goal_embed_dim: int,
+        use_heard_sound: bool = True,
+    ) -> None:
+        super().__init__()
+        self.use_heard_sound = use_heard_sound
+        self.goal_proj = nn.Sequential(
+            nn.Linear(goal_dim, goal_embed_dim),
+            nn.LayerNorm(goal_embed_dim),
+            nn.GELU(),
+        )
+        self.heard_proj = (
+            nn.Sequential(
+                nn.Linear(goal_dim, goal_embed_dim),
+                nn.LayerNorm(goal_embed_dim),
+                nn.GELU(),
+            )
+            if use_heard_sound
+            else None
+        )
+        in_dim = 6 * d_token + goal_embed_dim * (2 if use_heard_sound else 1)
+        self.mlp = nn.Sequential(
+            nn.Linear(in_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 1),
+        )
+
+    def _pool_events(self, proj: nn.Module, seq: torch.Tensor) -> torch.Tensor:
+        valid = seq[:, :, -1:].clamp(0.0, 1.0)
+        emb = proj(seq) * valid
+        return emb.sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)
+
+    def forward(
+        self,
+        z_seq: torch.Tensor,
+        goal_horizon: torch.Tensor,
+        heard_sound: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        z_flat = z_seq.reshape(z_seq.shape[0], -1)
+        g_pool = self._pool_events(self.goal_proj, goal_horizon)
+        if self.use_heard_sound and self.heard_proj is not None:
+            h_in = heard_sound if heard_sound is not None else torch.zeros_like(goal_horizon)
+            h_pool = self._pool_events(self.heard_proj, h_in)
+            feat = torch.cat([z_flat, g_pool, h_pool], dim=-1)
+        else:
+            feat = torch.cat([z_flat, g_pool], dim=-1)
+        return self.mlp(feat).squeeze(-1)
+
+
+class StochasticPolicyActor(nn.Module):
+    """Wraps GoalConditionedTokenController with learnable diagonal Gaussian exploration noise."""
+
+    def __init__(
+        self,
+        policy: GoalConditionedTokenController,
+        init_std: float,
+        min_std: float,
+        max_std: float,
+        act_dim: int = 22,
+    ) -> None:
+        super().__init__()
+        self.policy = policy
+        self.log_min = math.log(max(min_std, 1e-4))
+        self.log_max = math.log(max(max_std, min_std + 1e-4))
+        self.log_std = nn.Parameter(torch.full((act_dim,), math.log(init_std), dtype=torch.float32))
+
+    def get_std(self) -> torch.Tensor:
+        return torch.exp(torch.clamp(self.log_std, self.log_min, self.log_max))
+
+    def evaluate_chunk(
+        self,
+        z_chunk: torch.Tensor,        # (B, L, 6, d_token)
+        goal_chunk: torch.Tensor,     # (B, L, E, 7)
+        heard_chunk: torch.Tensor,    # (B, L, E, 7)
+        tip_x_chunk: torch.Tensor,    # (B, L, 5)
+        h0: torch.Tensor,             # (B, 6, d_model)
+        act_sample: torch.Tensor,     # (B, L, 22)
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Unroll GRU policy over contiguous chunk and return (logp, entropy, mu) of shapes (B, L), (B, L), (B, L, 22)."""
+        bsz, length = z_chunk.shape[:2]
+        hidden = h0 if self.policy.use_gru else None
+        mus: list[torch.Tensor] = []
+        for t in range(length):
+            tx_t = tip_x_chunk[:, t] if self.policy.use_pairwise_geom else None
+            hs_t = heard_chunk[:, t] if self.policy.use_heard_sound else None
+            mu_t, hidden = self.policy.forward_with_state(
+                z_chunk[:, t], goal_chunk[:, t], hidden, tip_x_norm=tx_t, heard_sound=hs_t
+            )
+            mus.append(mu_t)
+        mu = torch.stack(mus, dim=1)  # (B, L, 22)
+        std = self.get_std().view(1, 1, -1)
+        dist = torch.distributions.Normal(mu, std)
+        logp = dist.log_prob(act_sample).sum(dim=-1)
+        entropy = dist.entropy().sum(dim=-1)
+        return logp, entropy, mu
+
+
+def compute_gae(
+    rewards: np.ndarray,   # (N_ep, T)
+    values: np.ndarray,    # (N_ep, T + 1)
+    gamma: float,
+    gae_lambda: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute Generalized Advantage Estimation (GAE) and value targets per episode."""
+    n_ep, t_len = rewards.shape
+    adv = np.zeros((n_ep, t_len), dtype=np.float32)
+    last_gae = np.zeros(n_ep, dtype=np.float32)
+    for t in range(t_len - 1, -1, -1):
+        delta = rewards[:, t] + gamma * values[:, t + 1] - values[:, t]
+        last_gae = delta + gamma * gae_lambda * last_gae
+        adv[:, t] = last_gae
+    returns = adv + values[:, :t_len]
+    return adv, returns
+
+
+# Persistent worker state for zero-overhead MuJoCo parallel rollouts
+_WORKER_STATE: dict[str, Any] = {}
+
+
+def _init_ppo_worker(
+    env_cfg_path: str,
+    wm_cfg_path: str,
+    corpus_cfg_path: str,
+    listen_rw_cfg_path: str,
+    policy_cfg_dict: dict[str, Any],
+    wm_state: dict[str, Any],
+    obs_mean: np.ndarray,
+    obs_std: np.ndarray,
+) -> None:
+    torch.set_num_threads(1)
+    env_cfg = load_env_config(env_cfg_path)
+    wm_cfg = load_world_model_config(wm_cfg_path)
+    corpus_cfg = load_midi_corpus_config(corpus_cfg_path)
+    listen_rw_cfg = load_listening_reward_config(listen_rw_cfg_path)
+
+    env = Piano88Bio22Env(cfg=env_cfg)
+    corpus = DualHandCorpus(corpus_cfg)
+    wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)
+    wm.load_state_dict(wm_state)
+    wm.eval()
+    policy = GoalConditionedTokenController(PolicyArchConfig(**policy_cfg_dict), wm_cfg.model.d_token)
+    policy.eval()
+
+    _WORKER_STATE.clear()
+    _WORKER_STATE.update(
+        {
+            "env_cfg": env_cfg,
+            "env": env,
+            "corpus": corpus,
+            "wm": wm,
+            "policy": policy,
+            "listen_rw_cfg": listen_rw_cfg,
+            "rest_act_norm": get_rest_normalized_action(env_cfg),
+            "obs_mean": obs_mean.astype(np.float32),
+            "obs_std": obs_std.astype(np.float32),
+        }
+    )
+
+
+def _collect_ppo_worker_chunk(args: tuple[Any, ...]) -> dict[str, Any]:
+    policy_state, action_std, seeds, ep_dur_sec, chunk_len, jitter_lim = args
+    st = _WORKER_STATE
+    env: Piano88Bio22Env = st["env"]
+    env_cfg = st["env_cfg"]
+    corpus: DualHandCorpus = st["corpus"]
+    wm = st["wm"]
+    policy: GoalConditionedTokenController = st["policy"]
+    listen_rw_cfg = st["listen_rw_cfg"]
+    rest_act_norm = st["rest_act_norm"]
+    obs_mean = st["obs_mean"]
+    obs_std = st["obs_std"]
+
+    policy.load_state_dict(policy_state)
+    policy.eval()
+
+    n_steps = int(round(ep_dur_sec * env.control_hz))
+    n_steps = (n_steps // chunk_len) * chunk_len
+    n_chunks = n_steps // chunk_len
+    max_ev = env_cfg.goal_horizon.max_events
+    max_h_ev = env_cfg.heard_sound.max_events
+    x_scale = env_cfg.goal_horizon.key_rel_x_scale_m
+    d_model = policy.cfg.d_model
+    std_np = np.asarray(action_std, dtype=np.float32)
+    log_std_const = float(np.sum(np.log(std_np) + 0.5 * math.log(2.0 * math.pi)))
+
+    obs_l, goal_l, heard_l, tipx_l = [], [], [], []
+    act_samp_l, logp_l, rew_l, h0_l = [], [], [], []
+    stats_matched, stats_total, stats_extra, stats_black_fp, stats_cross_steps, stats_tot_steps = 0, 0, 0, 0, 0, 0
+    stats_rsound, stats_rextra, stats_rbio = [], [], []
+
+    with torch.no_grad():
+        for ep_seed in seeds:
+            rng = np.random.default_rng(ep_seed)
+            ep = corpus.sample_episode(env, rng, split="train", duration_sec=ep_dur_sec)
+            jitter = float(rng.uniform(-jitter_lim, jitter_lim))
+            obs = env.reset(seed=ep_seed, initial_wrist_x=ep.initial_wrist_x + jitter)
+            hidden = policy.init_hidden(1, torch.device("cpu"))
+
+            ep_obs = np.zeros((n_steps + 1, env.obs_dim), dtype=np.float32)
+            ep_goal = np.zeros((n_steps + 1, max_ev, GOAL_FEATURE_DIM), dtype=np.float32)
+            ep_heard = np.zeros((n_steps + 1, max_h_ev, GOAL_FEATURE_DIM), dtype=np.float32)
+            ep_tipx = np.zeros((n_steps, 5), dtype=np.float32)
+            ep_act_s = np.zeros((n_steps, env.act_dim), dtype=np.float32)
+            ep_logp = np.zeros(n_steps, dtype=np.float32)
+            ep_rew = np.zeros(n_steps, dtype=np.float32)
+            ep_h0 = np.zeros((n_chunks, 6, d_model), dtype=np.float32)
+
+            matched_cmds: set[int] = set()
+            prev_raw_act = rest_act_norm.copy()
+            ep_obs[0] = (obs - obs_mean) / obs_std
+
+            for t in range(n_steps):
+                if t % chunk_len == 0 and hidden is not None:
+                    ep_h0[t // chunk_len] = hidden.squeeze(0).numpy()
+                t_sec = float(env.data.time)
+                wx = float(env.get_wrist_qpos()[0])
+                goal = env.encode_goal_horizon(ep.commands, current_time=t_sec, wrist_x=wx)
+                heard = env.encode_heard_sound(current_time=t_sec, wrist_x=wx)
+                tx_n = (obs[env.obs_layout.tip_x_rel] / x_scale).astype(np.float32)
+                ep_goal[t] = goal
+                ep_heard[t] = heard
+                ep_tipx[t] = tx_n
+
+                o_t = torch.from_numpy(ep_obs[t]).unsqueeze(0)
+                g_t = torch.from_numpy(goal).unsqueeze(0)
+                h_t = torch.from_numpy(heard).unsqueeze(0) if policy.use_heard_sound else None
+                tx_t = torch.from_numpy(tx_n).unsqueeze(0) if policy.use_pairwise_geom else None
+                z = wm.encode(o_t)
+                mu_t, hidden = policy.forward_with_state(z, g_t, hidden, tip_x_norm=tx_t, heard_sound=h_t)
+                mu_np = mu_t.squeeze(0).numpy()
+
+                eps = rng.standard_normal(env.act_dim).astype(np.float32)
+                raw_sample = mu_np + std_np * eps
+                logp = -0.5 * float(np.sum(eps * eps)) - log_std_const
+                exec_act = np.clip(raw_sample, -1.0, 1.0)
+
+                prev_matched_n = len(matched_cmds)
+                res = env.step_normalized(exec_act)
+                bd = compute_listening_reward(
+                    ep.commands,
+                    matched_cmds,
+                    res,
+                    prev_wrist_x=wx,
+                    prev_time_sec=t_sec,
+                    key_x=env.key_x,
+                    lookahead_sec=env_cfg.goal_horizon.lookahead_sec,
+                    raw_act=exec_act,
+                    prev_raw_act=prev_raw_act,
+                    rest_act_norm=rest_act_norm,
+                    cfg=listen_rw_cfg,
+                )
+                prev_raw_act = exec_act.copy()
+                obs = res.obs
+
+                ep_obs[t + 1] = (obs - obs_mean) / obs_std
+                ep_act_s[t] = raw_sample
+                ep_logp[t] = logp
+                ep_rew[t] = bd.total
+
+                stats_rsound.append(bd.r_sound)
+                stats_rextra.append(bd.r_extra)
+                stats_rbio.append(bd.r_bio)
+                stats_tot_steps += 1
+                if float(np.min(np.diff(res.tip_positions[:, 0]))) < 0.0:
+                    stats_cross_steps += 1
+                new_onsets = [ev for ev in res.note_events if ev.type == "note_on"]
+                newly_matched = len(matched_cmds) - prev_matched_n
+                unmatched_step = max(0, len(new_onsets) - newly_matched)
+                stats_extra += unmatched_step
+                if unmatched_step > 0:
+                    stats_black_fp += sum(1 for ev in new_onsets if bool(env.key_is_black[ev.key_index]))
+
+            t_end = float(env.data.time)
+            wx_end = float(env.get_wrist_qpos()[0])
+            ep_goal[n_steps] = env.encode_goal_horizon(ep.commands, current_time=t_end, wrist_x=wx_end)
+            ep_heard[n_steps] = env.encode_heard_sound(current_time=t_end, wrist_x=wx_end)
+
+            stats_matched += len(matched_cmds)
+            stats_total += len(ep.commands)
+
+            obs_l.append(ep_obs)
+            goal_l.append(ep_goal)
+            heard_l.append(ep_heard)
+            tipx_l.append(ep_tipx)
+            act_samp_l.append(ep_act_s)
+            logp_l.append(ep_logp)
+            rew_l.append(ep_rew)
+            h0_l.append(ep_h0)
+
+    return {
+        "obs_norm": np.stack(obs_l, axis=0),
+        "goal": np.stack(goal_l, axis=0),
+        "heard": np.stack(heard_l, axis=0),
+        "tip_x": np.stack(tipx_l, axis=0),
+        "act_sample": np.stack(act_samp_l, axis=0),
+        "old_logp": np.stack(logp_l, axis=0),
+        "rewards": np.stack(rew_l, axis=0),
+        "chunk_h0": np.stack(h0_l, axis=0),
+        "stats": {
+            "matched": stats_matched,
+            "total_cmds": stats_total,
+            "extra": stats_extra,
+            "black_fp": stats_black_fp,
+            "cross_steps": stats_cross_steps,
+            "tot_steps": stats_tot_steps,
+            "r_sound_sum": float(np.sum(stats_rsound)),
+            "r_extra_sum": float(np.sum(stats_rextra)),
+            "r_bio_sum": float(np.sum(stats_rbio)),
+        },
+    }
+
+
+def _evaluate_policy_dual(
+    wm_cpu: nn.Module,
+    pol_cpu: GoalConditionedTokenController,
+    obs_mean: np.ndarray,
+    obs_std: np.ndarray,
+    env_cfg: Any,
+    lo: Any,
+    prim_eval_cfg: Any | None,
+    song_eval_cfg: Any,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    x_scale = env_cfg.goal_horizon.key_rel_x_scale_m
+    prim_rep: dict[str, Any] = {}
+    if prim_eval_cfg is not None:
+        steps_per_ep = int(round(prim_eval_cfg.episode_duration_sec * env_cfg.simulation.control_hz))
+        tracker = ObsAcousticTracker(env_cfg, lo) if pol_cpu.use_heard_sound else None
+        st: dict[str, Any] = {"step": 0, "hidden": None}
+
+        @torch.no_grad()
+        def _prim_act(obs_np: np.ndarray, goal_np: np.ndarray) -> np.ndarray:
+            if st["step"] % steps_per_ep == 0:
+                st["hidden"] = pol_cpu.init_hidden(1, torch.device("cpu"))
+                if tracker is not None:
+                    tracker.reset()
+            on = torch.from_numpy(((obs_np - obs_mean) / obs_std).astype(np.float32)).unsqueeze(0)
+            gt = torch.from_numpy(goal_np.astype(np.float32)).unsqueeze(0)
+            hs = torch.from_numpy(tracker.step_and_encode(obs_np)).unsqueeze(0) if tracker is not None else None
+            z = wm_cpu.encode(on)
+            tx = (
+                torch.from_numpy((obs_np[lo.tip_x_rel] / x_scale).astype(np.float32)).unsqueeze(0)
+                if pol_cpu.use_pairwise_geom
+                else None
+            )
+            act_t, st["hidden"] = pol_cpu.forward_with_state(z, gt, st["hidden"], tip_x_norm=tx, heard_sound=hs)
+            st["step"] += 1
+            return act_t.squeeze(0).numpy()
+
+        prim_rep = evaluate_controller(_prim_act, prim_eval_cfg)
+
+    s_tracker = ObsAcousticTracker(env_cfg, lo) if pol_cpu.use_heard_sound else None
+    s_st: dict[str, Any] = {"hidden": None}
+
+    def _s_reset() -> None:
+        s_st["hidden"] = pol_cpu.init_hidden(1, torch.device("cpu"))
+        if s_tracker is not None:
+            s_tracker.reset()
+
+    @torch.no_grad()
+    def _song_act(obs_np: np.ndarray, goal_np: np.ndarray) -> np.ndarray:
+        if s_st["hidden"] is None:
+            s_st["hidden"] = pol_cpu.init_hidden(1, torch.device("cpu"))
+        on = torch.from_numpy(((obs_np - obs_mean) / obs_std).astype(np.float32)).unsqueeze(0)
+        gt = torch.from_numpy(goal_np.astype(np.float32)).unsqueeze(0)
+        hs = torch.from_numpy(s_tracker.step_and_encode(obs_np)).unsqueeze(0) if s_tracker is not None else None
+        z = wm_cpu.encode(on)
+        tx = (
+            torch.from_numpy((obs_np[lo.tip_x_rel] / x_scale).astype(np.float32)).unsqueeze(0)
+            if pol_cpu.use_pairwise_geom
+            else None
+        )
+        act_t, s_st["hidden"] = pol_cpu.forward_with_state(z, gt, s_st["hidden"], tip_x_norm=tx, heard_sound=hs)
+        return act_t.squeeze(0).numpy()
+
+    song_rep = evaluate_controller_on_songs(_song_act, song_eval_cfg, on_episode_reset=_s_reset)
+    return prim_rep, song_rep
+
+
+def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
+    torch.manual_seed(cfg.seed)
+    np.random.seed(cfg.seed)
+    dev = select_device()
+
+    env_cfg = load_env_config(cfg.env_config_path)
+    wm_cfg = load_world_model_config(cfg.wm_config_path)
+    song_eval_cfg = load_song_eval_config(cfg.song_eval_config_path)
+    prim_eval_cfg = load_primitive_eval_config(cfg.eval_config_path) if cfg.run_primitive_eval else None
+
+    env = Piano88Bio22Env(cfg=env_cfg)
+    ckpt = torch.load(cfg.init_checkpoint_path, map_location="cpu", weights_only=False)
+    pol_cfg = PolicyArchConfig(**ckpt["policy_cfg"])
+    obs_mean = ckpt["obs_mean"].astype(np.float32)
+    obs_std = ckpt["obs_std"].astype(np.float32)
+
+    # 1. Frozen JEPA World Model encoder (stationary physical perception)
+    wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window).to(dev)
+    wm.load_state_dict(ckpt["wm_state_dict"])
+    wm.eval()
+    for p in wm.parameters():
+        p.requires_grad_(False)
+
+    wm_cpu = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)
+    wm_cpu.load_state_dict(ckpt["wm_state_dict"])
+    wm_cpu.eval()
+
+    # 2. Stochastic Recurrent Policy initialized from JEPA-pretrained controller
+    policy = GoalConditionedTokenController(pol_cfg, wm_cfg.model.d_token).to(dev)
+    policy.load_state_dict(ckpt["policy_state_dict"])
+    actor = StochasticPolicyActor(
+        policy,
+        init_std=cfg.init_action_std,
+        min_std=cfg.min_action_std,
+        max_std=cfg.max_action_std,
+        act_dim=env.act_dim,
+    ).to(dev)
+
+    ref_policy: GoalConditionedTokenController | None = None
+    if cfg.kl_to_ref_coef > 0.0:
+        ref_policy = copy.deepcopy(policy).to(dev)
+        ref_policy.eval()
+        for p in ref_policy.parameters():
+            p.requires_grad_(False)
+
+    # 3. Value network V(Z, G, H)
+    value_net = ListeningValueNet(
+        d_token=wm_cfg.model.d_token,
+        goal_dim=pol_cfg.goal_dim,
+        hidden_dim=cfg.value_hidden_dim,
+        goal_embed_dim=cfg.value_goal_embed_dim,
+        use_heard_sound=pol_cfg.use_heard_sound,
+    ).to(dev)
+
+    opt_actor = torch.optim.AdamW(actor.parameters(), lr=cfg.policy_lr, weight_decay=1e-4)
+    opt_value = torch.optim.AdamW(value_net.parameters(), lr=cfg.value_lr, weight_decay=1e-4)
+
+    out_dir = Path(cfg.checkpoint_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    wm_cpu_sd = {k: v.detach().cpu() for k, v in wm_cpu.state_dict().items()}
+
+    def _build_payload(pol_sd: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "exp_name": cfg.exp_name,
+            "wm_state_dict": wm_cpu_sd,
+            "policy_state_dict": pol_sd,
+            "policy_cfg": asdict(pol_cfg),
+            "obs_mean": obs_mean,
+            "obs_std": obs_std,
+            "wm_config_path": cfg.wm_config_path,
+            "env_config_path": cfg.env_config_path,
+        }
+
+    print(
+        f"[{cfg.exp_name}] Real-Physics Listening PPO | init={cfg.init_checkpoint_path} | "
+        f"iters={cfg.iterations} eps/iter={cfg.episodes_per_iter} workers={cfg.workers} device={dev}"
+    )
+
+    t_start = time.perf_counter()
+    eval_history: list[dict[str, Any]] = []
+    best_score = -1e9
+    best_iter = 0
+    best_payload: dict[str, Any] | None = None
+    best_entry: dict[str, Any] | None = None
+
+    n_workers = max(1, min(cfg.workers, cfg.episodes_per_iter))
+    pool: ProcessPoolExecutor | None = None
+    if n_workers > 1:
+        pool = ProcessPoolExecutor(
+            max_workers=n_workers,
+            initializer=_init_ppo_worker,
+            initargs=(
+                cfg.env_config_path,
+                cfg.wm_config_path,
+                cfg.corpus_config_path,
+                cfg.listening_reward_config_path,
+                asdict(pol_cfg),
+                wm_cpu_sd,
+                obs_mean,
+                obs_std,
+            ),
+        )
+    else:
+        _init_ppo_worker(
+            cfg.env_config_path,
+            cfg.wm_config_path,
+            cfg.corpus_config_path,
+            cfg.listening_reward_config_path,
+            asdict(pol_cfg),
+            wm_cpu_sd,
+            obs_mean,
+            obs_std,
+        )
+
+    try:
+        for it in range(1, cfg.iterations + 1):
+            frac = (it - 1) / float(max(1, cfg.iterations - 1))
+            lr_scale = cfg.lr_min_ratio + 0.5 * (1.0 - cfg.lr_min_ratio) * (1.0 + math.cos(math.pi * frac))
+            for pg in opt_actor.param_groups:
+                pg["lr"] = cfg.policy_lr * lr_scale
+            for pg in opt_value.param_groups:
+                pg["lr"] = cfg.value_lr * lr_scale
+
+            pol_cpu_sd = {k: v.detach().cpu() for k, v in actor.policy.state_dict().items()}
+            act_std_np = actor.get_std().detach().cpu().numpy()
+            seeds = [cfg.seed + it * 1000 + i for i in range(cfg.episodes_per_iter)]
+
+            if pool is None:
+                batch = _collect_ppo_worker_chunk(
+                    (pol_cpu_sd, act_std_np, seeds, cfg.episode_duration_sec, cfg.chunk_len, cfg.reset_wrist_jitter_m)
+                )
+            else:
+                chunks_s: list[list[int]] = [[] for _ in range(n_workers)]
+                for idx, s in enumerate(seeds):
+                    chunks_s[idx % n_workers].append(s)
+                t_args = [
+                    (pol_cpu_sd, act_std_np, ch, cfg.episode_duration_sec, cfg.chunk_len, cfg.reset_wrist_jitter_m)
+                    for ch in chunks_s
+                    if ch
+                ]
+                parts = list(pool.map(_collect_ppo_worker_chunk, t_args))
+                batch = {
+                    k: np.concatenate([p[k] for p in parts], axis=0)
+                    for k in parts[0]
+                    if k != "stats"
+                }
+                agg_s = {sk: sum(p["stats"][sk] for p in parts) for sk in parts[0]["stats"]}
+                batch["stats"] = agg_s
+
+            obs_norm = batch["obs_norm"]  # (N, T+1, obs_dim)
+            goal = batch["goal"]          # (N, T+1, E, 7)
+            heard = batch["heard"]        # (N, T+1, E, 7)
+            tip_x = batch["tip_x"]        # (N, T, 5)
+            act_sample = batch["act_sample"]
+            old_logp = batch["old_logp"]
+            rewards = batch["rewards"]
+            chunk_h0 = batch["chunk_h0"]  # (N, C, d_model)
+            st = batch["stats"]
+
+            n_ep, t_len = rewards.shape
+            n_chunks = chunk_h0.shape[1]
+
+            # Encode frozen JEPA latent Z and current V(s) once on GPU
+            with torch.no_grad():
+                obs_flat = torch.from_numpy(obs_norm.reshape(-1, obs_norm.shape[-1])).to(dev)
+                goal_flat = torch.from_numpy(goal.reshape(-1, goal.shape[2], goal.shape[3])).to(dev)
+                heard_flat = torch.from_numpy(heard.reshape(-1, heard.shape[2], heard.shape[3])).to(dev)
+
+                z_parts, v_parts = [], []
+                enc_bs = 1024
+                for s_i in range(0, obs_flat.shape[0], enc_bs):
+                    zb = wm.encode(obs_flat[s_i : s_i + enc_bs])
+                    vb = value_net(zb, goal_flat[s_i : s_i + enc_bs], heard_flat[s_i : s_i + enc_bs])
+                    z_parts.append(zb)
+                    v_parts.append(vb)
+                z_all = torch.cat(z_parts, dim=0).reshape(n_ep, t_len + 1, 6, wm_cfg.model.d_token)
+                v_all_np = torch.cat(v_parts, dim=0).reshape(n_ep, t_len + 1).cpu().numpy()
+
+            adv_np, ret_np = compute_gae(rewards, v_all_np, cfg.gamma, cfg.gae_lambda)
+            adv_norm = (adv_np - adv_np.mean()) / (adv_np.std() + 1e-8)
+
+            # Reshape into (N * C, chunk_len, ...) tensors on GPU
+            total_c = n_ep * n_chunks
+            z_c = z_all[:, :t_len].reshape(total_c, cfg.chunk_len, 6, wm_cfg.model.d_token)
+            g_c = torch.from_numpy(goal[:, :t_len]).to(dev).reshape(total_c, cfg.chunk_len, goal.shape[2], GOAL_FEATURE_DIM)
+            h_c = torch.from_numpy(heard[:, :t_len]).to(dev).reshape(total_c, cfg.chunk_len, heard.shape[2], GOAL_FEATURE_DIM)
+            tx_c = torch.from_numpy(tip_x).to(dev).reshape(total_c, cfg.chunk_len, 5)
+            as_c = torch.from_numpy(act_sample).to(dev).reshape(total_c, cfg.chunk_len, env.act_dim)
+            olp_c = torch.from_numpy(old_logp).to(dev).reshape(total_c, cfg.chunk_len)
+            adv_c = torch.from_numpy(adv_norm).to(dev).reshape(total_c, cfg.chunk_len)
+            ret_c = torch.from_numpy(ret_np).to(dev).reshape(total_c, cfg.chunk_len)
+            old_v_c = torch.from_numpy(v_all_np[:, :t_len]).to(dev).reshape(total_c, cfg.chunk_len)
+            h0_c = torch.from_numpy(chunk_h0).to(dev).reshape(total_c, 6, pol_cfg.d_model)
+
+            # Precompute frozen reference policy means if KL anchor enabled
+            ref_mu_c: torch.Tensor | None = None
+            if ref_policy is not None and cfg.kl_to_ref_coef > 0.0:
+                with torch.no_grad():
+                    rm_parts = []
+                    for s_i in range(0, total_c, cfg.batch_chunks):
+                        sl = slice(s_i, s_i + cfg.batch_chunks)
+                        rh = h0_c[sl] if ref_policy.use_gru else None
+                        mus_b = []
+                        for step_k in range(cfg.chunk_len):
+                            tx_k = tx_c[sl, step_k] if ref_policy.use_pairwise_geom else None
+                            hs_k = h_c[sl, step_k] if ref_policy.use_heard_sound else None
+                            mu_k, rh = ref_policy.forward_with_state(
+                                z_c[sl, step_k], g_c[sl, step_k], rh, tip_x_norm=tx_k, heard_sound=hs_k
+                            )
+                            mus_b.append(mu_k)
+                        rm_parts.append(torch.stack(mus_b, dim=1))
+                    ref_mu_c = torch.cat(rm_parts, dim=0)
+
+            # PPO Minibatch Epochs
+            actor.train()
+            value_net.train()
+            pol_loss_acc, vf_loss_acc, kl_acc, ref_kl_acc, ent_acc, n_upd = 0.0, 0.0, 0.0, 0.0, 0.0, 0
+            warmup_only = it <= cfg.value_warmup_iters
+            stop_early = False
+
+            for _ep in range(cfg.ppo_epochs):
+                perm = torch.randperm(total_c, device=dev)
+                for s_i in range(0, total_c, cfg.batch_chunks):
+                    idx = perm[s_i : s_i + cfg.batch_chunks]
+                    if len(idx) < 4:
+                        continue
+                    # Value update
+                    zv = z_c[idx].reshape(-1, 6, wm_cfg.model.d_token)
+                    gv = g_c[idx].reshape(-1, g_c.shape[2], GOAL_FEATURE_DIM)
+                    hv = h_c[idx].reshape(-1, h_c.shape[2], GOAL_FEATURE_DIM)
+                    v_pred = value_net(zv, gv, hv).reshape(len(idx), cfg.chunk_len)
+                    v_clipped = old_v_c[idx] + torch.clamp(v_pred - old_v_c[idx], -cfg.vf_clip_eps, cfg.vf_clip_eps)
+                    vf_l1 = (v_pred - ret_c[idx]).pow(2)
+                    vf_l2 = (v_clipped - ret_c[idx]).pow(2)
+                    vf_loss = 0.5 * torch.maximum(vf_l1, vf_l2).mean()
+
+                    opt_value.zero_grad()
+                    vf_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(value_net.parameters(), cfg.grad_clip_norm)
+                    opt_value.step()
+                    vf_loss_acc += float(vf_loss.item())
+
+                    if not warmup_only:
+                        new_logp, ent, new_mu = actor.evaluate_chunk(
+                            z_c[idx], g_c[idx], h_c[idx], tx_c[idx], h0_c[idx], as_c[idx]
+                        )
+                        log_ratio = new_logp - olp_c[idx]
+                        ratio = torch.exp(log_ratio)
+                        approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
+                        if cfg.target_kl > 0.0 and approx_kl > cfg.target_kl * 1.5:
+                            stop_early = True
+                            break
+
+                        surr1 = ratio * adv_c[idx]
+                        surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_c[idx]
+                        p_loss = -torch.minimum(surr1, surr2).mean()
+                        ent_mean = ent.mean()
+                        ref_pen = torch.tensor(0.0, device=dev)
+                        if ref_mu_c is not None and cfg.kl_to_ref_coef > 0.0:
+                            ref_pen = (new_mu - ref_mu_c[idx]).pow(2).mean()
+
+                        loss = p_loss - cfg.entropy_coef * ent_mean + cfg.kl_to_ref_coef * ref_pen
+                        opt_actor.zero_grad()
+                        loss.backward()
+                        torch.nn.utils.clip_grad_norm_(actor.parameters(), cfg.grad_clip_norm)
+                        opt_actor.step()
+
+                        pol_loss_acc += float(p_loss.item())
+                        kl_acc += approx_kl
+                        ref_kl_acc += float(ref_pen.item())
+                        ent_acc += float(ent_mean.item())
+                    n_upd += 1
+                if stop_early:
+                    break
+
+            n_u = max(1, n_upd)
+            rec_r = st["matched"] / float(max(1, st["total_cmds"]))
+            ext_r = st["extra"] / float(max(1, st["total_cmds"]))
+            blk_r = st["black_fp"] / float(max(1, st["total_cmds"]))
+            crs_r = st["cross_steps"] / float(max(1, st["tot_steps"]))
+            r_mean = float(rewards.mean())
+            rs_mean = st["r_sound_sum"] / float(max(1, st["tot_steps"]))
+            std_mean = float(actor.get_std().mean().item())
+
+            tag = "V-WARM" if warmup_only else f"kl={kl_acc/n_u:.4f}"
+            print(
+                f"  iter {it:02d}/{cfg.iterations} | r={r_mean:+.3f} (rs={rs_mean:+.3f}) | "
+                f"Rec={rec_r:.3f} Ext={ext_r:.3f} Blk={blk_r:.3f} Cross={crs_r*100:.1f}% | "
+                f"vf={vf_loss_acc/n_u:.3f} {tag} std={std_mean:.3f} lr={lr_scale:.2f}"
+            )
+
+            if it % cfg.eval_every_iters == 0 or it == cfg.iterations:
+                pol_eval = GoalConditionedTokenController(pol_cfg, wm_cfg.model.d_token)
+                pol_eval.load_state_dict({k: v.detach().cpu() for k, v in actor.policy.state_dict().items()})
+                pol_eval.eval()
+                prim_rep, song_rep = _evaluate_policy_dual(
+                    wm_cpu, pol_eval, obs_mean, obs_std, env_cfg, env.obs_layout, prim_eval_cfg, song_eval_cfg
+                )
+                sov = song_rep["overall"]
+                print(
+                    f"    [SONG i{it:02d}] FrameF1={sov['frame_f1']:.4f} OnsetF1={sov['onset_f1_50ms']:.4f} "
+                    f"NoteOff={sov['note_offset_f1']:.4f} Rec={sov['matched_recall']:.3f} "
+                    f"Extra={sov['extra_onset_ratio']:.3f} Cross={sov['crossing_rate']*100:.2f}% "
+                    f"Ent={sov['finger_entropy_norm']:.3f} Act={sov['active_fingers']:.1f}/5"
+                )
+                if prim_rep:
+                    pov = prim_rep["overall"]
+                    print(
+                        f"    [PRIM i{it:02d}] FrameF1={pov['frame_f1']:.4f} OnsetF1={pov['onset_f1_50ms']:.4f} "
+                        f"NoteOff={pov['note_offset_f1']:.4f} Extra={pov['extra_onset_ratio']:.3f} "
+                        f"Cross={pov['crossing_rate']*100:.2f}%"
+                    )
+                song_score = 0.5 * (float(sov["frame_f1"]) + float(sov["onset_f1_50ms"]))
+                if prim_rep and cfg.best_eval_song_weight < 1.0:
+                    pov = prim_rep["overall"]
+                    prim_score = 0.5 * (float(pov["frame_f1"]) + float(pov["onset_f1_50ms"]))
+                    comp = cfg.best_eval_song_weight * song_score + (1.0 - cfg.best_eval_song_weight) * prim_score
+                else:
+                    comp = song_score
+
+                entry = {
+                    "iter": it,
+                    "eval": prim_rep,
+                    "song_eval": song_rep,
+                    "composite_score": round(comp, 4),
+                }
+                eval_history.append(entry)
+                if cfg.select_best_checkpoint and comp > best_score:
+                    best_score = comp
+                    best_iter = it
+                    best_entry = entry
+                    best_payload = _build_payload({k: v.detach().cpu().clone() for k, v in actor.policy.state_dict().items()})
+                    torch.save(best_payload, out_dir / "controller_best.pt")
+                    print(f"    [BEST i{it:02d}] score={best_score:.4f} -> saved controller_best.pt")
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
+
+    train_sec = round(time.perf_counter() - t_start, 2)
+    last_payload = _build_payload({k: v.detach().cpu() for k, v in actor.policy.state_dict().items()})
+    torch.save(last_payload, out_dir / "controller_last.pt")
+    if cfg.select_best_checkpoint and best_payload is not None:
+        torch.save(best_payload, out_dir / "controller.pt")
+        chosen = best_entry
+    else:
+        torch.save(last_payload, out_dir / "controller.pt")
+        chosen = eval_history[-1] if eval_history else None
+
+    report = {
+        "exp_name": cfg.exp_name,
+        "train_sec": train_sec,
+        "selected_iter": best_iter if (cfg.select_best_checkpoint and best_payload is not None) else cfg.iterations,
+        "best_score": round(best_score, 4) if best_payload is not None else None,
+        "final_eval": chosen["eval"] if chosen else {},
+        "final_song_eval": chosen.get("song_eval", {}) if chosen else {},
+        "eval_history": eval_history,
+    }
+    (out_dir / "eval_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    if chosen and chosen.get("song_eval"):
+        (out_dir / "song_eval.json").write_text(json.dumps(chosen["song_eval"], indent=2), encoding="utf-8")
+
+    print(f"[{cfg.exp_name}] finished in {train_sec}s -> {out_dir / 'controller.pt'} (best iter={report['selected_iter']})")
+    return report
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Stage C Real-Physics Listening-First PPO fine-tuner.")
+    ap.add_argument("--config", type=str, required=True)
+    args = ap.parse_args()
+    train_ppo(load_ppo_config(args.config))
+
+
+if __name__ == "__main__":
+    main()

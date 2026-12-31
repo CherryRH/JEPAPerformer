@@ -94,17 +94,24 @@ def compute_listening_reward(
         else:
             r_extra -= cfg.w_extra_onset
 
-    # 1b. Full 88-key sustain & release envelope match
+    # 1b. Full 88-key sustain & release envelope match (+ optional pre-contact silence margin)
     target_mask = np.zeros(n_keys, dtype=bool)
+    lead_mask = np.zeros(n_keys, dtype=bool)
     for cmd in commands:
         if cmd.onset_sec <= t_now <= cmd.onset_sec + cmd.duration_sec:
             target_mask[cmd.key_index] = True
+        elif cmd.onset_sec - cfg.precontact_lead_sec <= t_now < cmd.onset_sec:
+            lead_mask[cmd.key_index] = True
 
     ringing_mask = step_result.key_pressed > 0.5
     n_target = int(np.sum(target_mask))
     sustain_hit = float(np.sum(ringing_mask & target_mask)) / float(n_target) if n_target > 0 else 0.0
     sustain_wrong = float(np.sum(ringing_mask & (~target_mask)))
     r_sustain = cfg.w_sustain_hit * sustain_hit - cfg.w_sustain_wrong * sustain_wrong
+    if cfg.w_precontact_wrong > 0.0:
+        quiet_mask = (~target_mask) & (~lead_mask)
+        precontact_pen = float(np.sum(np.square(step_result.key_depths[quiet_mask])))
+        r_sustain -= cfg.w_precontact_wrong * precontact_pen
 
     r_sound = r_onset + r_sustain + r_extra
 
@@ -115,10 +122,14 @@ def compute_listening_reward(
     )
     r_reach = cfg.w_reach * (cfg.reach_gamma * phi_next - phi_prev)
 
-    # 3. Minimal macro biomechanical smoothness + rest-hover effort
+    # 3. Minimal macro biomechanical smoothness + rest-hover effort (+ optional restrained anti-crossing)
     smooth_pen = float(np.mean((raw_act - prev_raw_act) ** 2))
     effort_pen = float(np.mean((raw_act - rest_act_norm) ** 2))
-    r_bio = -(cfg.w_smooth * smooth_pen + cfg.w_rest_effort * effort_pen)
+    cross_pen = 0.0
+    if cfg.w_crossing > 0.0:
+        sep = np.diff(step_result.tip_positions[:, 0])
+        cross_pen = float(np.mean(np.maximum(0.0, cfg.min_tip_sep_m - sep) ** 2)) * 1000.0
+    r_bio = -(cfg.w_smooth * smooth_pen + cfg.w_rest_effort * effort_pen + cfg.w_crossing * cross_pen)
 
     total = r_sound + r_reach + r_bio
     return ListeningRewardBreakdown(

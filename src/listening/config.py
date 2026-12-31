@@ -20,12 +20,16 @@ class ListeningRewardConfig:
     w_extra_onset: float = 2.0
     w_sustain_hit: float = 1.0
     w_sustain_wrong: float = 1.2
+    w_precontact_wrong: float = 0.0
+    precontact_lead_sec: float = 0.04
     w_reach: float = 1.5
     reach_gamma: float = 0.96
     reach_half_span_m: float = 0.055
     reach_scale_m: float = 0.1652
     w_smooth: float = 0.25
     w_rest_effort: float = 0.05
+    w_crossing: float = 0.0
+    min_tip_sep_m: float = 0.014
 
 
 def load_listening_reward_config(
@@ -41,10 +45,14 @@ def load_listening_reward_config(
         w_extra_onset=float(raw["w_extra_onset"]),
         w_sustain_hit=float(raw["w_sustain_hit"]),
         w_sustain_wrong=float(raw["w_sustain_wrong"]),
+        w_precontact_wrong=float(raw.get("w_precontact_wrong", 0.0)),
+        precontact_lead_sec=float(raw.get("precontact_lead_sec", 0.04)),
         w_reach=float(raw["w_reach"]),
         reach_gamma=float(raw["reach_gamma"]),
         reach_half_span_m=float(raw["reach_half_span_m"]),
         reach_scale_m=float(raw["reach_scale_m"]),
         w_smooth=float(raw["w_smooth"]),
         w_rest_effort=float(raw["w_rest_effort"]),
+        w_crossing=float(raw.get("w_crossing", 0.0)),
+        min_tip_sep_m=float(raw.get("min_tip_sep_m", 0.014)),
     )

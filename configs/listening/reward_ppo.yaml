@@ -1,0 +1,27 @@
+# Real-Physics Listening-First PPO Reward Configuration
+# Acoustic truth strictly dominates: any false onset (black_fp, neighbor_white, retrigger)
+# yields strict net negative reward, backed by pre-contact non-target key silence margin
+# and restrained macro biomechanical polish.
+
+onset_tol_sec: 0.050
+
+# Principle 1: Full 88-key clean acoustic fidelity (R_sound)
+w_onset: 3.5
+w_vel_err: 0.8
+w_extra_onset: 4.2
+w_sustain_hit: 1.2
+w_sustain_wrong: 2.2
+w_precontact_wrong: 0.65
+precontact_lead_sec: 0.04
+
+# Principle 2: Potential-based out-of-span macro-reach shaping (0 inside natural hand span)
+w_reach: 1.2
+reach_gamma: 0.96
+reach_half_span_m: 0.055
+reach_scale_m: 0.1652
+
+# Principle 3: Lightweight macro biomechanical polish (R_bio)
+w_smooth: 0.25
+w_rest_effort: 0.08
+w_crossing: 0.45
+min_tip_sep_m: 0.014
