@@ -5,9 +5,9 @@ title: "[EXP] "
 labels: ["experiment"]
 ---
 
-## 关联周报与分支
-- 周报：`docs/weekly/2026-Wxx.md`
-- 分支：`exp/wXX-...`
+## 关联主线与分支
+- 主线文档：`docs/YYYY-MM-DD-mainline.md`
+- 分支：`exp/...`
 
 ## 研究假设（Hypothesis）
 > 明确说明要验证的单一架构/方法假设，禁止与超参微调混做。
@@ -23,4 +23,4 @@ labels: ["experiment"]
 
 ## 判定标准（Success / Dead End）
 - 成立条件：
-- 证伪条件（若证伪需记录至本周周报 Dead Ends）：
+- 证伪条件（若证伪需记录至当前主线文档 Dead Ends）：

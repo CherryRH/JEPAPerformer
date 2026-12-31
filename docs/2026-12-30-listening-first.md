@@ -1,4 +1,4 @@
-# 2027-W01 周报：以“听”为核心的声学闭环具身架构（Listening-First Embodied Pianist）
+# 2026-12-30 主线：以“听”为核心的声学闭环具身架构（Listening-First Embodied Pianist）
 
 ## 1. 本周主线定位：从“动作代理约束”转向“听觉闭环涌现”
 
