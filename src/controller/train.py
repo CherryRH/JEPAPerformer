@@ -1087,7 +1087,7 @@ def train_controller(cfg: ControllerConfig, device: torch.device | None = None) 
                 o0_r = replay["obs"][e, t0]
                 io0.append((o0_r - obs_mean) / obs_std)
                 itx0.append(o0_r[lo.tip_x_rel] / x_scale)
-                ikx0.append(o0_r[lo.local_key_x_rel] / x_scale)
+                ikx0.append(o0_r[lo.local_key_x_rel])
                 ikb0.append(o0_r[lo.local_key_is_black])
                 ipa0.append(replay["actions"][e, t0 - 1] if t0 > 0 else np.zeros(env.act_dim, dtype=np.float32))
                 ig.append(replay["goals"][e, t0 : t0 + hi])

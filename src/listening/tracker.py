@@ -52,7 +52,8 @@ class ObsAcousticTracker:
     def step_and_encode(self, obs: np.ndarray) -> np.ndarray:
         """Advance acoustic state from current 166D obs and return (max_events, 7) HeardSound tensor."""
         pressed = obs[self.layout.local_pressed] > 0.5
-        rel_xs = obs[self.layout.local_key_x_rel]
+        # obs[local_key_x_rel] is already normalized by key_rel_x_scale_m -> convert back to physical meters
+        rel_xs = obs[self.layout.local_key_x_rel] * self.env_cfg.goal_horizon.key_rel_x_scale_m
         is_blks = obs[self.layout.local_key_is_black] > 0.5
         norm_kvs = obs[self.layout.local_key_vels]
 

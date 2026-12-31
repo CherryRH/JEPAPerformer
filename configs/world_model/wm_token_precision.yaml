@@ -26,6 +26,7 @@ model:
   use_wrist_broadcast: true
   white_pitch_m: 0.0236
   geom_scale_m: 0.05
+  key_rel_x_scale_m: 1.0
 
 train:
   seed: 42

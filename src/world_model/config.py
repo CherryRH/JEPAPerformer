@@ -25,6 +25,7 @@ class WMArchConfig:
     use_wrist_broadcast: bool = False
     white_pitch_m: float = 0.0236
     geom_scale_m: float = 0.05
+    key_rel_x_scale_m: float = 0.1652
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,7 @@ def load_world_model_config(path: str | Path) -> WorldModelConfig:
             use_wrist_broadcast=bool(m.get("use_wrist_broadcast", False)),
             white_pitch_m=float(m.get("white_pitch_m", 0.0236)),
             geom_scale_m=float(m.get("geom_scale_m", 0.05)),
+            key_rel_x_scale_m=float(m.get("key_rel_x_scale_m", 0.1652)),
         ),
         train=WMTrainConfig(
             seed=int(t["seed"]),

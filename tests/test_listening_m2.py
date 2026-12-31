@@ -22,12 +22,16 @@ def test_obs_acoustic_tracker_matches_real_press_and_echo_decay() -> None:
     assert h0.shape == (8, 7) and np.all(h0 == 0.0)
 
     press = get_rest_normalized_action(env.cfg)
-    press[14] = 0.95  # press middle finger firmly
+    press[17] = 0.95  # press OFF-CENTER ring finger firmly to catch any rel_x scaling mismatch
     saw_ring = False
     for _ in range(30):
         res = env.step_normalized(press)
         h = tracker.step_and_encode(res.obs)
+        h_env = env.encode_heard_sound()
         if float(h[0, 6]) > 0.5 and abs(float(h[0, 5]) - 1.0) < 1e-5:
+            assert float(h_env[0, 6]) > 0.5
+            # Exact coordinate parity between ObsAcousticTracker and env.encode_heard_sound()
+            assert abs(float(h[0, 0]) - float(h_env[0, 0])) < 1e-3
             saw_ring = True
             break
     assert saw_ring

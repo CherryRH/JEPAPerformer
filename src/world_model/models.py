@@ -150,6 +150,7 @@ class _FactorizedEntityEncoder(nn.Module):
         use_geom_bias: bool = False,
         white_pitch_m: float = 0.0236,
         geom_scale_m: float = 0.05,
+        key_rel_x_scale_m: float = 0.1652,
     ) -> None:
         super().__init__()
         self.layout = layout
@@ -159,6 +160,7 @@ class _FactorizedEntityEncoder(nn.Module):
         self.use_geom_bias = bool(use_geom_bias)
         self.white_pitch_m = float(white_pitch_m)
         self.geom_scale_m = float(geom_scale_m)
+        self.key_rel_x_scale_m = float(key_rel_x_scale_m)
 
         # Self-Body: Wrist (5 q + 5 v + 5 prev_act = 15D)
         self.wrist_proj = nn.Sequential(nn.Linear(15, d_token), nn.LayerNorm(d_token), nn.SiLU(), nn.Linear(d_token, d_token))
@@ -188,11 +190,11 @@ class _FactorizedEntityEncoder(nn.Module):
         bsz = x_norm.shape[0]
         lo = self.layout
         x_phys = x_norm * self.obs_std.unsqueeze(0) + self.obs_mean.unsqueeze(0)
-        tip_x = x_phys[:, lo.tip_x_rel]            # (B, 5) meters
-        tip_y = x_phys[:, lo.tip_y_rel]            # (B, 5) meters
-        tip_z = x_phys[:, lo.tip_heights]          # (B, 5) meters
-        key_x = x_phys[:, lo.local_key_x_rel]      # (B, K) meters
-        key_blk = x_phys[:, lo.local_key_is_black] # (B, K) {0, 1}
+        tip_x = x_phys[:, lo.tip_x_rel]                                    # (B, 5) meters
+        tip_y = x_phys[:, lo.tip_y_rel]                                    # (B, 5) meters
+        tip_z = x_phys[:, lo.tip_heights]                                  # (B, 5) meters
+        key_x = x_phys[:, lo.local_key_x_rel] * self.key_rel_x_scale_m     # (B, K) meters
+        key_blk = x_phys[:, lo.local_key_is_black]                         # (B, K) {0, 1}
 
         dx_pitch = (tip_x.unsqueeze(2) - key_x.unsqueeze(1)) / self.white_pitch_m  # (B, 5, K)
         abs_dx = dx_pitch.abs()
@@ -293,6 +295,7 @@ class FactorizedTokenJEPA(BaseEmbodiedWorldModel):
             use_geom_bias=arch_cfg.use_geom_bias,
             white_pitch_m=arch_cfg.white_pitch_m,
             geom_scale_m=arch_cfg.geom_scale_m,
+            key_rel_x_scale_m=arch_cfg.key_rel_x_scale_m,
         )
         self.target_encoder = copy.deepcopy(self.encoder)
         for p in self.target_encoder.parameters():
