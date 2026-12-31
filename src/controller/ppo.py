@@ -85,6 +85,7 @@ class PPOConfig:
     select_best_checkpoint: bool
     best_eval_song_weight: float
     run_primitive_eval: bool
+    policy_arch: PolicyArchConfig | None = None
     source_path: str = ""
 
 
@@ -95,6 +96,23 @@ def load_ppo_config(path: str | Path) -> PPOConfig:
     r = raw["rollout"]
     o = raw["ppo"]
     e = raw["eval"]
+    pol_arch: PolicyArchConfig | None = None
+    if "policy" in raw and raw["policy"] is not None:
+        pm = raw["policy"]
+        pol_arch = PolicyArchConfig(
+            goal_dim=int(pm["goal_dim"]),
+            d_model=int(pm["d_model"]),
+            n_heads=int(pm["n_heads"]),
+            n_layers=int(pm["n_layers"]),
+            ffn_mult=int(pm["ffn_mult"]),
+            dropout=float(pm["dropout"]),
+            use_gru=bool(pm.get("use_gru", True)),
+            independent_finger_heads=bool(pm.get("independent_finger_heads", True)),
+            history_warmup_steps=int(pm.get("history_warmup_steps", 4)),
+            use_pairwise_geom=bool(pm.get("use_pairwise_geom", True)),
+            geom_edge_dim=int(pm.get("geom_edge_dim", 6)),
+            use_heard_sound=bool(pm.get("use_heard_sound", True)),
+        )
     return PPOConfig(
         exp_name=str(raw["exp_name"]),
         env_config_path=str(raw["env_config_path"]),
@@ -142,6 +160,7 @@ def load_ppo_config(path: str | Path) -> PPOConfig:
         select_best_checkpoint=bool(e["select_best_checkpoint"]),
         best_eval_song_weight=float(e["best_eval_song_weight"]),
         run_primitive_eval=bool(e["run_primitive_eval"]),
+        policy_arch=pol_arch,
         source_path=str(p.as_posix()),
     )
 
@@ -634,24 +653,48 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
 
     env = Piano88Bio22Env(cfg=env_cfg)
     ckpt = torch.load(cfg.init_checkpoint_path, map_location="cpu", weights_only=False)
-    pol_cfg = PolicyArchConfig(**ckpt["policy_cfg"])
+    is_wm_coldstart = "policy_state_dict" not in ckpt
+    if is_wm_coldstart:
+        if cfg.policy_arch is None:
+            raise ValueError("Cold-starting PPO from a Stage A WM checkpoint requires a `policy:` section in YAML.")
+        pol_cfg = cfg.policy_arch
+        wm_sd_init = ckpt["model_state_dict"]
+    else:
+        pol_cfg = PolicyArchConfig(**ckpt["policy_cfg"])
+        wm_sd_init = ckpt["wm_state_dict"]
     obs_mean = ckpt["obs_mean"].astype(np.float32)
     obs_std = ckpt["obs_std"].astype(np.float32)
 
     # 1. Frozen JEPA World Model encoder (stationary physical perception)
     wm = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window).to(dev)
-    wm.load_state_dict(ckpt["wm_state_dict"])
+    wm.load_state_dict(wm_sd_init)
     wm.eval()
     for p in wm.parameters():
         p.requires_grad_(False)
 
     wm_cpu = build_world_model(wm_cfg.model, env.obs_layout, env.act_dim, env_cfg.keyboard.local_key_window)
-    wm_cpu.load_state_dict(ckpt["wm_state_dict"])
+    wm_cpu.load_state_dict(wm_sd_init)
     wm_cpu.eval()
 
-    # 2. Stochastic Recurrent Policy initialized from JEPA-pretrained controller
+    # 2. Stochastic Recurrent Policy (warm-started from controller or cold-started at physical rest pose)
     policy = GoalConditionedTokenController(pol_cfg, wm_cfg.model.d_token).to(dev)
-    policy.load_state_dict(ckpt["policy_state_dict"])
+    if not is_wm_coldstart:
+        policy.load_state_dict(ckpt["policy_state_dict"])
+    else:
+        rest_n = np.clip(get_rest_normalized_action(env_cfg), -0.95, 0.95)
+        rest_pre = np.arctanh(rest_n).astype(np.float32)
+        with torch.no_grad():
+            policy.wrist_head.weight.mul_(0.05)
+            policy.wrist_head.bias.copy_(torch.from_numpy(rest_pre[:5]).to(dev))
+            policy.thumb_head.weight.mul_(0.05)
+            policy.thumb_head.bias.copy_(torch.from_numpy(rest_pre[5:10]).to(dev))
+            if policy.independent_finger_heads:
+                for fi, head in enumerate(policy.finger4_heads):
+                    head.weight.mul_(0.05)
+                    head.bias.copy_(torch.from_numpy(rest_pre[10 + fi * 3 : 13 + fi * 3]).to(dev))
+            else:
+                policy.finger4_head.weight.mul_(0.05)
+                policy.finger4_head.bias.copy_(torch.from_numpy(rest_pre[10:13]).to(dev))
     use_cosine_std = cfg.std_schedule.lower() == "cosine"
     actor = StochasticPolicyActor(
         policy,

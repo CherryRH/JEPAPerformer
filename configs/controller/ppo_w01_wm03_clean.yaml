@@ -1,49 +1,64 @@
-# Exp W01-PPO-05: Clean Bug-Free Stage C Real-Physics PPO on W01-WM-03 + W01-CTRL-09
-# End-to-end bug-free pipeline (exact meter WM geom bias, exact ObsAcousticTracker parity,
-# HoldNoteJudge with Late-Catch, decoupled KL/VF, cosine std annealing, 16D Asymmetric Critic).
+# Exp W01-PPO-05: Pure Real-Physics Listening PPO Cold-Start Directly from Bug-Free 1.05mm W01-WM-03
+# Subtraction ablation: removes Stage B Dyna completely (no imagination bias, no zero-thumb lock-in).
+# Initializes fresh 5-finger policy at exact physical rest pose (wrist_y=0mm, z=30mm, 0% crossing)
+# and trains end-to-end in real MuJoCo physics using HoldNoteJudge + 16D Asymmetric Critic.
 
 exp_name: "w01_ppo05_wm03_clean"
 env_config_path: "configs/env/piano88_bio22_listening.yaml"
 wm_config_path: "configs/world_model/wm_token_precision_v2.yaml"
-init_checkpoint_path: "checkpoints/w01_ctrl09_wm03_clean/controller.pt"
+init_checkpoint_path: "checkpoints/w01_wm03_geom_clean/model.pt"
 corpus_config_path: "configs/data/midi_corpus.yaml"
 eval_config_path: "configs/eval/primitives.yaml"
 song_eval_config_path: "configs/eval/songs.yaml"
 listening_reward_config_path: "configs/listening/reward_hold_game.yaml"
 checkpoint_dir: "checkpoints/w01_ppo05_wm03_clean"
 
+policy:
+  goal_dim: 7
+  d_model: 128
+  n_heads: 4
+  n_layers: 2
+  ffn_mult: 2
+  dropout: 0.0
+  use_gru: true
+  independent_finger_heads: true
+  history_warmup_steps: 4
+  use_pairwise_geom: true
+  geom_edge_dim: 6
+  use_heard_sound: true
+
 rollout:
   seed: 202705
-  iterations: 60
+  iterations: 80
   episodes_per_iter: 48
   episode_duration_sec: 6.5
   workers: 8
   reset_wrist_jitter_m: 0.015
 
 ppo:
-  init_action_std: 0.085
-  end_action_std: 0.028
+  init_action_std: 0.28
+  end_action_std: 0.035
   std_schedule: "cosine"
   min_action_std: 0.020
-  max_action_std: 0.20
+  max_action_std: 0.35
   gamma: 0.96
   gae_lambda: 0.95
   reward_scale: 0.12
-  clip_eps: 0.18
+  clip_eps: 0.20
   vf_clip_eps: 10.0
   ppo_epochs: 4
   chunk_len: 25
   batch_chunks: 64
-  policy_lr: 0.00007
+  policy_lr: 0.00025
   value_lr: 0.0008
-  lr_min_ratio: 0.15
-  entropy_coef: 0.0002
+  lr_min_ratio: 0.10
+  entropy_coef: 0.0003
   value_coef: 0.5
-  kl_to_ref_coef: 0.005
-  target_kl: 0.015
+  kl_to_ref_coef: 0.0
+  target_kl: 0.020
   grad_clip_norm: 0.8
-  value_warmup_iters: 3
-  actor_warmup_iters: 3
+  value_warmup_iters: 2
+  actor_warmup_iters: 2
   value_hidden_dim: 256
   value_goal_embed_dim: 64
   use_asymmetric_critic: true
