@@ -1,0 +1,64 @@
+# Exp W01-WM-03: Bug-Free Geometric Precision Token JEPA
+# Identical to W01-WM-02 except fixing the 6.05x local_key_x_rel unit bug in _build_geom_bias
+# (key_rel_x_scale_m: 0.1652 so Finger<->Key Gaussian spotlight aligns to exact physical meters).
+
+exp_name: "w01_wm03_geom_clean"
+env_config_path: "configs/env/piano88_bio22_listening.yaml"
+eval_config_path: "configs/eval/world_model.yaml"
+train_dataset_path: "data/stage_a_precision/train.npz"
+eval_dataset_path: "data/stage_a_listening/eval.npz"
+checkpoint_dir: "checkpoints/w01_wm03_geom_clean"
+
+model:
+  arch: "token"
+  latent_dim: 256
+  hidden_dim: 384
+  enc_layers: 3
+  pred_layers: 3
+  d_token: 128
+  n_heads: 4
+  ffn_mult: 3
+  dropout: 0.0
+  predict_acoustic_events: false
+  use_geom_bias: true
+  use_mlp_probes: true
+  use_wrist_broadcast: true
+  white_pitch_m: 0.0236
+  geom_scale_m: 0.05
+  key_rel_x_scale_m: 0.1652
+
+train:
+  seed: 42
+  epochs: 35
+  batch_size: 256
+  rollout_horizon: 10
+  window_stride: 2
+  lr: 0.0008
+  weight_decay: 0.0001
+  grad_clip_norm: 1.0
+  ema_tau_start: 0.990
+  ema_tau_end: 0.998
+  obs_std_floor: 0.01
+
+loss:
+  w_jepa: 1.0
+  w_sadl_var: 1.0
+  w_sadl_cov: 0.08
+  sadl_std_target: 1.0
+  w_depth: 5.0
+  w_key_vel: 2.0
+  w_strike_vel: 3.5
+  w_tip_pos: 120.0
+  w_tip_sep: 40.0
+  w_force: 1.5
+  w_onset: 0.0
+  onset_pos_weight: 12.0
+  w_ringing: 0.0
+  ringing_pos_weight: 4.0
+  contact_weight_boost: 5.0
+  contact_depth_threshold: 0.05
+  strike_vel_boost: 8.0
+  strike_vel_cond_weight: 2.5
+  tip_pos_beta: 0.002
+  w_probe_h0: 0.8
+  horizon_decay: 0.93
