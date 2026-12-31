@@ -83,6 +83,7 @@ class PPOConfig:
     priv_embed_dim: int
     unfreeze_wm_encoder: bool
     wm_encoder_lr: float
+    disable_heard_sound: bool
     eval_every_iters: int
     select_best_checkpoint: bool
     best_eval_song_weight: float
@@ -160,6 +161,7 @@ def load_ppo_config(path: str | Path) -> PPOConfig:
         priv_embed_dim=int(o.get("priv_embed_dim", 64)),
         unfreeze_wm_encoder=bool(o.get("unfreeze_wm_encoder", False)),
         wm_encoder_lr=float(o.get("wm_encoder_lr", 0.000015)),
+        disable_heard_sound=bool(o.get("disable_heard_sound", False)),
         eval_every_iters=int(e["eval_every_iters"]),
         select_best_checkpoint=bool(e["select_best_checkpoint"]),
         best_eval_song_weight=float(e["best_eval_song_weight"]),
@@ -378,7 +380,7 @@ def _init_ppo_worker(
 
 
 def _collect_ppo_worker_chunk(args: tuple[Any, ...]) -> dict[str, Any]:
-    policy_state, wm_state, action_std, seeds, ep_dur_sec, chunk_len, jitter_lim = args
+    policy_state, wm_state, action_std, seeds, ep_dur_sec, chunk_len, jitter_lim, disable_heard = args
     st = _WORKER_STATE
     env: Piano88Bio22Env = st["env"]
     env_cfg = st["env_cfg"]
@@ -454,7 +456,11 @@ def _collect_ppo_worker_chunk(args: tuple[Any, ...]) -> dict[str, Any]:
                 t_sec = float(env.data.time)
                 wx = float(env.get_wrist_qpos()[0])
                 goal = env.encode_goal_horizon(ep.commands, current_time=t_sec, wrist_x=wx)
-                heard = env.encode_heard_sound(current_time=t_sec, wrist_x=wx)
+                heard = (
+                    np.zeros((max_h_ev, GOAL_FEATURE_DIM), dtype=np.float32)
+                    if disable_heard
+                    else env.encode_heard_sound(current_time=t_sec, wrist_x=wx)
+                )
                 tx_n = (obs[env.obs_layout.tip_x_rel] / x_scale).astype(np.float32)
                 ep_goal[t] = goal
                 ep_heard[t] = heard
@@ -531,7 +537,11 @@ def _collect_ppo_worker_chunk(args: tuple[Any, ...]) -> dict[str, Any]:
             t_end = float(env.data.time)
             wx_end = float(env.get_wrist_qpos()[0])
             ep_goal[n_steps] = env.encode_goal_horizon(ep.commands, current_time=t_end, wrist_x=wx_end)
-            ep_heard[n_steps] = env.encode_heard_sound(current_time=t_end, wrist_x=wx_end)
+            ep_heard[n_steps] = (
+                np.zeros((max_h_ev, GOAL_FEATURE_DIM), dtype=np.float32)
+                if disable_heard
+                else env.encode_heard_sound(current_time=t_end, wrist_x=wx_end)
+            )
 
             if judge is not None:
                 stats_matched += judge.n_head_hits
@@ -591,12 +601,14 @@ def _evaluate_policy_dual(
     lo: Any,
     prim_eval_cfg: Any | None,
     song_eval_cfg: Any,
+    disable_heard: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     x_scale = env_cfg.goal_horizon.key_rel_x_scale_m
+    use_tracker = pol_cpu.use_heard_sound and (not disable_heard)
     prim_rep: dict[str, Any] = {}
     if prim_eval_cfg is not None:
         steps_per_ep = int(round(prim_eval_cfg.episode_duration_sec * env_cfg.simulation.control_hz))
-        tracker = ObsAcousticTracker(env_cfg, lo) if pol_cpu.use_heard_sound else None
+        tracker = ObsAcousticTracker(env_cfg, lo) if use_tracker else None
         st: dict[str, Any] = {"step": 0, "hidden": None}
 
         @torch.no_grad()
@@ -620,7 +632,7 @@ def _evaluate_policy_dual(
 
         prim_rep = evaluate_controller(_prim_act, prim_eval_cfg)
 
-    s_tracker = ObsAcousticTracker(env_cfg, lo) if pol_cpu.use_heard_sound else None
+    s_tracker = ObsAcousticTracker(env_cfg, lo) if use_tracker else None
     s_st: dict[str, Any] = {"hidden": None}
 
     def _s_reset() -> None:
@@ -832,14 +844,32 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
 
             if pool is None:
                 batch = _collect_ppo_worker_chunk(
-                    (pol_cpu_sd, wm_worker_sd, act_std_np, seeds, cfg.episode_duration_sec, cfg.chunk_len, cfg.reset_wrist_jitter_m)
+                    (
+                        pol_cpu_sd,
+                        wm_worker_sd,
+                        act_std_np,
+                        seeds,
+                        cfg.episode_duration_sec,
+                        cfg.chunk_len,
+                        cfg.reset_wrist_jitter_m,
+                        cfg.disable_heard_sound,
+                    )
                 )
             else:
                 chunks_s: list[list[int]] = [[] for _ in range(n_workers)]
                 for idx, s in enumerate(seeds):
                     chunks_s[idx % n_workers].append(s)
                 t_args = [
-                    (pol_cpu_sd, wm_worker_sd, act_std_np, ch, cfg.episode_duration_sec, cfg.chunk_len, cfg.reset_wrist_jitter_m)
+                    (
+                        pol_cpu_sd,
+                        wm_worker_sd,
+                        act_std_np,
+                        ch,
+                        cfg.episode_duration_sec,
+                        cfg.chunk_len,
+                        cfg.reset_wrist_jitter_m,
+                        cfg.disable_heard_sound,
+                    )
                     for ch in chunks_s
                     if ch
                 ]
@@ -1028,7 +1058,15 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
                 pol_eval.load_state_dict({k: v.detach().cpu() for k, v in actor.policy.state_dict().items()})
                 pol_eval.eval()
                 prim_rep, song_rep = _evaluate_policy_dual(
-                    wm_cpu, pol_eval, obs_mean, obs_std, env_cfg, env.obs_layout, prim_eval_cfg, song_eval_cfg
+                    wm_cpu,
+                    pol_eval,
+                    obs_mean,
+                    obs_std,
+                    env_cfg,
+                    env.obs_layout,
+                    prim_eval_cfg,
+                    song_eval_cfg,
+                    disable_heard=cfg.disable_heard_sound,
                 )
                 sov = song_rep["overall"]
                 print(
