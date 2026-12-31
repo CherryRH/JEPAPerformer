@@ -21,9 +21,9 @@ rollout:
   reset_wrist_jitter_m: 0.015
 
 ppo:
-  init_action_std: 0.085
+  init_action_std: 0.10
   min_action_std: 0.020
-  max_action_std: 0.20
+  max_action_std: 0.22
   gamma: 0.96
   gae_lambda: 0.95
   reward_scale: 0.15
@@ -32,12 +32,12 @@ ppo:
   ppo_epochs: 4
   chunk_len: 25
   batch_chunks: 64
-  policy_lr: 0.00012
+  policy_lr: 0.00018
   value_lr: 0.0008
   lr_min_ratio: 0.12
-  entropy_coef: 0.00025
+  entropy_coef: 0.0003
   value_coef: 0.5
-  kl_to_ref_coef: 0.015
+  kl_to_ref_coef: 0.005
   target_kl: 0.012
   grad_clip_norm: 0.8
   value_warmup_iters: 3
