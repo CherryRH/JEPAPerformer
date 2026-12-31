@@ -411,7 +411,7 @@ def _collect_ppo_worker_chunk(args: tuple[Any, ...]) -> dict[str, Any]:
     obs_l, goal_l, heard_l, tipx_l, priv_l = [], [], [], [], []
     act_samp_l, logp_l, rew_l, h0_l = [], [], [], []
     stats_matched, stats_total, stats_extra, stats_black_fp, stats_cross_steps, stats_tot_steps = 0, 0, 0, 0, 0, 0
-    stats_completed, stats_missed, stats_fc, stats_combo_sum = 0, 0, 0, 0
+    stats_completed, stats_missed = 0, 0
     stats_rsound, stats_rextra, stats_rbio = [], [], []
     use_hold_judge = bool(listen_rw_cfg.use_hold_game_judge)
 
@@ -547,8 +547,6 @@ def _collect_ppo_worker_chunk(args: tuple[Any, ...]) -> dict[str, Any]:
                 stats_matched += judge.n_head_hits
                 stats_completed += judge.n_completed
                 stats_missed += judge.n_missed
-                stats_fc += int(judge.full_combo_awarded)
-                stats_combo_sum += judge.max_combo
             else:
                 stats_matched += len(matched_cmds)
             stats_total += len(ep.commands)
@@ -577,8 +575,6 @@ def _collect_ppo_worker_chunk(args: tuple[Any, ...]) -> dict[str, Any]:
             "matched": stats_matched,
             "completed": stats_completed,
             "missed": stats_missed,
-            "fc": stats_fc,
-            "combo_sum": stats_combo_sum,
             "n_eps": len(seeds),
             "total_cmds": stats_total,
             "extra": stats_extra,
@@ -1039,7 +1035,7 @@ def train_ppo(cfg: PPOConfig) -> dict[str, Any]:
 
             tag = "V-WARM" if warmup_only else f"kl/d={kl_acc/n_pu:.4f} u={n_pol_upd}"
             game_tag = (
-                f" Comp={comp_r:.2f} Cmb={st['combo_sum']/max(1,st['n_eps']):.1f} FC={st['fc']}"
+                f" Comp={comp_r:.2f}"
                 if listen_rw_cfg.use_hold_game_judge
                 else ""
             )

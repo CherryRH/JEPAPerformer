@@ -1,0 +1,58 @@
+# Exp W01-PPO-06: End-to-End Bug-Free Stage C Real-Physics PPO on W01-WM-03 + W01-CTRL-10
+# Minimal 4-principle event-level acoustic reward + Unfrozen WM encoder (1.5e-5) +
+# HeardSound + 14D Asymmetric Critic + decoupled KL/VF + cosine exploration std annealing.
+
+exp_name: "w01_ppo06_wm03_final"
+env_config_path: "configs/env/piano88_bio22_listening.yaml"
+wm_config_path: "configs/world_model/wm_token_precision_v2.yaml"
+init_checkpoint_path: "checkpoints/w01_ctrl10_wm03_final/controller.pt"
+corpus_config_path: "configs/data/midi_corpus.yaml"
+eval_config_path: "configs/eval/primitives.yaml"
+song_eval_config_path: "configs/eval/songs.yaml"
+listening_reward_config_path: "configs/listening/reward_hold_game.yaml"
+checkpoint_dir: "checkpoints/w01_ppo06_wm03_final"
+
+rollout:
+  seed: 202706
+  iterations: 60
+  episodes_per_iter: 48
+  episode_duration_sec: 6.5
+  workers: 8
+  reset_wrist_jitter_m: 0.015
+
+ppo:
+  init_action_std: 0.090
+  end_action_std: 0.025
+  std_schedule: "cosine"
+  min_action_std: 0.020
+  max_action_std: 0.20
+  gamma: 0.96
+  gae_lambda: 0.95
+  reward_scale: 0.12
+  clip_eps: 0.18
+  vf_clip_eps: 10.0
+  ppo_epochs: 4
+  chunk_len: 25
+  batch_chunks: 64
+  policy_lr: 0.00008
+  value_lr: 0.0008
+  lr_min_ratio: 0.12
+  entropy_coef: 0.0002
+  value_coef: 0.5
+  kl_to_ref_coef: 0.005
+  target_kl: 0.015
+  grad_clip_norm: 0.8
+  value_warmup_iters: 3
+  actor_warmup_iters: 3
+  value_hidden_dim: 256
+  value_goal_embed_dim: 64
+  use_asymmetric_critic: true
+  priv_embed_dim: 64
+  unfreeze_wm_encoder: true
+  wm_encoder_lr: 0.000015
+
+eval:
+  eval_every_iters: 5
+  select_best_checkpoint: true
+  best_eval_song_weight: 1.0
+  run_primitive_eval: true

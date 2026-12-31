@@ -1,39 +1,26 @@
-# Continuous Rhythm-Game Hold-Note Judgement Reward (Listening-First RL v3b)
-# Strictly ordered payoff with smooth Late-Catch band (eliminates the -16 late-hit cliff):
-#   Clean Full Hold (~+11..16) >> Early Release (~+6.5) > Late Catch (~+4.5) >> Miss (-2.2) > Extra (-3.8)
-# Once released early, the note is consumed (RELEASED) so re-pressing it is penalized as -w_extra_onset.
+# Minimal 4-Principle Event-Level Acoustic Reward (Listening-First RL)
+# 1. Timely onset (+w_head with smooth timing & velocity match + smooth late-catch band)
+# 2. Explicit miss penalty (-w_miss when unplayed past deadline)
+# 3. Clean hold (+w_hold_step) with +-tail_tol release grace; overhang penalized only past grace
+# 4. Consumed note lifecycle: re-pressing a released/completed key is penalized as -w_extra_onset
 
 use_hold_game_judge: true
 
-# Continuous head, late-catch, and tail judgement windows
 onset_tol_sec: 0.065
 head_tol_sec: 0.065
 late_tol_sec: 0.140
-head_min_score: 0.50
 late_head_score: 0.20
 tail_tol_sec: 0.075
 tail_max_dur_frac: 0.45
-tail_min_score: 0.45
 
-# Strictly positive-bias payoff for clean play, explicit miss penalty, zero overhang cliff in +-tail_tol
 w_head: 5.0
 w_vel_err: 0.7
-w_hold: 2.5
-w_hold_step: 1.2
-w_tail: 2.5
+w_hold_step: 1.4
 w_miss: 2.2
 w_extra_onset: 3.8
 w_overhang_step: 1.5
 w_precontact_wrong: 0.25
 precontact_lead_sec: 0.05
-
-# Combo streak, 4-note clean phrase clear, and episode Full Combo bonus
-w_combo_step: 0.8
-combo_cap: 8
-phrase_combo_len: 4
-w_phrase_bonus: 2.5
-w_full_combo_bonus: 12.0
-fc_min_notes: 3
 
 # Principle 2: Potential-based out-of-span macro-reach shaping (0 inside natural hand span)
 w_reach: 1.2
